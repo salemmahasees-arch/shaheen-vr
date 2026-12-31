@@ -55,7 +55,7 @@ jobs:
           package com.shaheen.vr;
 
           import android.app.Activity;
-          import android.graphics.*; import android.opengl.Matrix; import com.google.ar.core.Camera;
+          import android.graphics.*; import android.opengl.Matrix; import com.google.ar.core.Camera; import android.graphics.ImageFormat;
           import android.media.Image;
           import android.opengl.*;
           import android.os.Bundle;
