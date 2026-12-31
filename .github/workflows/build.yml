@@ -38,6 +38,7 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <uses-permission android:name="android.permission.CAMERA"/>
+            <uses-permission android:name="android.permission.INTERNET"/>
             <queries><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent></queries>
             <uses-feature android:name="android.hardware.camera.ar" android:required="true"/>
             <application android:label="شاهين VR" android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
@@ -223,6 +224,8 @@ jobs:
               }
               p.setColor(0xe6ffffff);
               c.drawRoundRect(166, 256, 346, 274, 9, 9, p);
+              tile(c, "−", 90, 240, 150, 294, 36);
+              tile(c, "+", 362, 240, 422, 294, 36);
             }
 
             void appGrid(Canvas c) {
@@ -242,6 +245,68 @@ jobs:
               }
               tile(c, "السابق", 16, 268, 248, 312, 24);
               tile(c, "التالي", 264, 268, 496, 312, 24);
+            }
+
+            float scale = 1;
+            boolean touching;
+            long touchStart;
+            int webId;
+            android.graphics.SurfaceTexture webTex;
+            android.webkit.WebView web;
+            android.app.Presentation screen2;
+            android.hardware.display.VirtualDisplay display;
+            final float[] st = new float[16];
+            final FloatBuffer webQuad = buf(-.4f,-.25f, .4f,-.25f, -.4f,.147f, .4f,.147f), webUv = buf(new float[8]);
+
+            // our own hidden screen: a web page drawn into a texture inside the window
+            void createWeb() {
+              webId = texture(36197);
+              webTex = new android.graphics.SurfaceTexture(webId);
+              webTex.setDefaultBufferSize(1280, 636);
+              android.view.Surface surface = new android.view.Surface(webTex);
+              runOnUiThread(() -> {
+                if (display != null) display.release();
+                if (screen2 != null) screen2.dismiss();
+                android.hardware.display.DisplayManager dmg = (android.hardware.display.DisplayManager) getSystemService(DISPLAY_SERVICE);
+                display = dmg.createVirtualDisplay("shaheen", 1280, 636, 240, surface, 2 | 8);
+                screen2 = new android.app.Presentation(this, display.getDisplay());
+                web = new android.webkit.WebView(screen2.getContext());
+                web.getSettings().setJavaScriptEnabled(true);
+                web.getSettings().setDomStorageEnabled(true);
+                web.getSettings().setMediaPlaybackRequiresUserGesture(false);
+                web.setWebViewClient(new android.webkit.WebViewClient());
+                screen2.setContentView(web);
+                screen2.show();
+              });
+            }
+
+            void browse(String url) {
+              page = 6;
+              runOnUiThread(() -> { if (web != null) web.loadUrl(url); });
+            }
+
+            void touch(int action, float x, float y) {
+              long now = android.os.SystemClock.uptimeMillis();
+              if (action == 0) touchStart = now;
+              long begun = touchStart;
+              float px = x / 512 * 1280, py = (y - 66) / 254 * 636;
+              runOnUiThread(() -> {
+                if (screen2 == null) return;
+                android.view.MotionEvent ev = android.view.MotionEvent.obtain(begun, now, action, px, py, 0);
+                ev.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+                screen2.getWindow().getDecorView().dispatchTouchEvent(ev);
+                ev.recycle();
+              });
+            }
+
+            void drawWeb(float[] m) {
+              float[] base = {0, 0, 1, 0, 0, 1, 1, 1}, out = new float[4];
+              for (int i = 0; i < 4; i++) {
+                Matrix.multiplyMV(out, 0, st, 0, new float[]{base[i * 2], base[i * 2 + 1], 0, 1}, 0);
+                webUv.put(i * 2, out[0]);
+                webUv.put(i * 2 + 1, out[1]);
+              }
+              draw(camProg, 36197, webId, webQuad, webUv, m);
             }
 
             void paintUi() {
@@ -264,6 +329,9 @@ jobs:
               p.setTextAlign(Paint.Align.CENTER);
               c.drawText("شاهين VR", 256, 46, p);
               if (page != 0) tile(c, "رجوع", 12, 10, 120, 60, 26);
+              tile(c, "−", 384, 10, 440, 60, 36);
+              tile(c, "+", 446, 10, 502, 60, 36);
+              if (page == 6) tile(c, "للخلف", 126, 10, 176, 60, 18);
               if (page == 4) appGrid(c);
               else if (page == 5) {
                 tile(c, "الساعة", 16, 76, 248, 188, 40);
@@ -278,12 +346,28 @@ jobs:
                   float x = 16 + (i % 4) * 122, y = 122 + (i / 4) * 49;
                   tile(c, KEYS[i], x, y, x + 114, y + 44, 30);
                 }
-              } else {
+              } else if (page == 3) {
                 tile(c, watch(), 16, 80, 496, 210, 80);
                 tile(c, watchStart > 0 ? "وقّف" : "ابدأ", 264, 224, 496, 308, 36);
                 tile(c, "صفّر", 16, 224, 248, 308, 36);
               }
               GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, ui, 0);
+            }
+
+            // cursor position in window pixels
+            float[] onWindow(float[] res, float[] cursor) {
+              float[] screen = new float[8], out = new float[4];
+              for (int i = 0; i < 4; i++) {
+                Matrix.multiplyMV(out, 0, res, 0, new float[]{quad.get(i * 2), quad.get(i * 2 + 1), 0, 1}, 0);
+                if (out[3] <= 0) return null;
+                screen[i * 2] = (out[0] / out[3] + 1) / 2 * (w / 2);
+                screen[i * 2 + 1] = (1 - out[1] / out[3]) / 2 * h;
+              }
+              android.graphics.Matrix toUi = new android.graphics.Matrix();
+              if (!toUi.setPolyToPoly(screen, 0, new float[]{0, 320, 512, 320, 0, 0, 512, 0}, 0, 4)) return null;
+              float[] hit = cursor.clone();
+              toUi.mapPoints(hit);
+              return hit;
             }
 
             void key(String k) {
@@ -310,20 +394,26 @@ jobs:
             boolean tap(float x, float y) {
               if (x < 0 || x > 512 || y < 0 || y > 320) return true;
               if (page == 0) {
-                if (y > 240 && x > 150 && x < 362) return false;
+                if (y > 232) {
+                  if (x > 80 && x < 160) scale = Math.max(.5f, scale - .2f);
+                  else if (x > 352 && x < 432) scale = Math.min(3f, scale + .2f);
+                  else if (x > 160 && x < 352) return false;
+                  return true;
+                }
                 if (y < 96 || y > 226 || x < 128) return true;
                 int i = (int) ((x - 128) / 94);
-                if (i == 0) {
-                  android.content.Intent yt = getPackageManager().getLaunchIntentForPackage("com.google.android.youtube");
-                  open(yt != null ? yt : new android.content.Intent("android.intent.action.VIEW", android.net.Uri.parse("https://youtube.com")));
-                } else if (i == 1) open(new android.content.Intent("android.intent.action.VIEW", android.net.Uri.parse("https://google.com")));
+                if (i == 0) browse("https://m.youtube.com");
+                else if (i == 1) browse("https://www.google.com");
                 else if (i == 2) page = 4;
                 else if (i == 3) page = 5;
                 return true;
               }
               if (y < 66) {
-                if (x < 130) { page = 0; return true; }
-                return false;
+                if (x < 124) { page = 0; runOnUiThread(() -> { if (web != null) web.loadUrl("about:blank"); }); }
+                else if (x > 382) scale = x < 443 ? Math.max(.5f, scale - .2f) : Math.min(3f, scale + .2f);
+                else if (page == 6 && x < 196) runOnUiThread(() -> { if (web != null && web.canGoBack()) web.goBack(); });
+                else return false;
+                return true;
               }
               if (page == 4) {
                 loadApps();
@@ -333,8 +423,10 @@ jobs:
                 } else {
                   int i = appPage * 8 + (y > 170 ? 4 : 0) + Math.max(0, Math.min(3, (int) ((x - 16) / 120)));
                   if (i < apps.size()) {
-                    android.content.pm.ActivityInfo info = apps.get(i).activityInfo;
-                    open(new android.content.Intent("android.intent.action.MAIN").setClassName(info.packageName, info.name));
+                    String pkg = apps.get(i).activityInfo.packageName;
+                    if (pkg.contains("youtube")) browse("https://m.youtube.com");
+                    else if (pkg.contains("chrome") || pkg.contains("browser")) browse("https://www.google.com");
+                    else runOnUiThread(() -> Toast.makeText(this, "هاد التطبيق لسه ما بيفتح جوا النظارة", Toast.LENGTH_SHORT).show());
                   }
                 }
               } else if (page == 5) {
@@ -385,6 +477,7 @@ jobs:
               winProg = program(vs, "precision mediump float;uniform sampler2D s;varying vec2 v;void main(){gl_FragColor=texture2D(s,v);}");
               camTex = texture(36197);
               winTex = texture(GLES20.GL_TEXTURE_2D);
+              createWeb();
               skyTex = texture(GLES20.GL_TEXTURE_2D);
               Bitmap sky = Bitmap.createBitmap(1024, 512, Bitmap.Config.ARGB_8888);
               Canvas sc = new Canvas(sky);
@@ -547,9 +640,17 @@ jobs:
                     shownAt = dragPose;
                   }
                   shownAt.toMatrix(model, 0);
+                  Matrix.scaleM(model, 0, scale, scale, 1);
                   Matrix.multiplyMM(mv, 0, vm, 0, model, 0);
                   Matrix.multiplyMM(res, 0, proj, 0, mv, 0);
                   visible = true;
+                }
+                if (touching) {
+                  float[] at = visible && cursor != null ? onWindow(res, cursor) : null;
+                  if (!now || at == null) {
+                    touching = false;
+                    touch(at == null ? 3 : 1, at == null ? 0 : at[0], at == null ? 0 : at[1]);
+                  } else touch(2, at[0], at[1]);
                 }
                 if (click && visible) {
                   float[] screen = new float[8], out = new float[4];
@@ -564,7 +665,10 @@ jobs:
                   float[] hit = cursor.clone();
                   if (front && toUi.setPolyToPoly(screen, 0, new float[]{0, 320, 512, 320, 0, 0, 512, 0}, 0, 4)) {
                     toUi.mapPoints(hit);
-                    move = !tap(hit[0], hit[1]);
+                    if (page == 6 && hit[0] >= 0 && hit[0] <= 512 && hit[1] > 66 && hit[1] <= 320) {
+                      touching = true;
+                      touch(0, hit[0], hit[1]);
+                    } else move = !tap(hit[0], hit[1]);
                   }
                   boolean away = !front;
                   if (front) {
@@ -594,12 +698,15 @@ jobs:
                 Matrix.setIdentityM(id, 0);
                 GLES20.glEnable(GLES20.GL_BLEND);
                 GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+                webTex.updateTexImage();
+                webTex.getTransformMatrix(st);
                 paintUi();
                 for (int eye = 0; eye < 2; eye++) {
                   GLES20.glViewport(eye * w / 2, 0, w / 2, h);
                   if (night) draw(winProg, GLES20.GL_TEXTURE_2D, skyTex, ndc, winUv, id);
                   else draw(camProg, 36197, camTex, ndc, camUv, id);
                   if (visible) draw(winProg, GLES20.GL_TEXTURE_2D, winTex, quad, winUv, res);
+                  if (visible && page == 6) drawWeb(res);
                   if (cursor != null) {
                     int s = now ? 14 : 26;
                     GLES20.glEnable(GLES20.GL_SCISSOR_TEST);
