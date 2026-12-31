@@ -26,7 +26,7 @@ jobs:
             namespace 'com.shaheen.vr'
             compileSdk 34
             defaultConfig { applicationId 'com.shaheen.vr'; minSdk 24; targetSdk 34; versionCode 1; versionName '0.1'
-              ndk{ abiFilters 'arm64-v8a' } } 
+              ndk { abiFilters 'arm64-v8a' } }
             androidResources { noCompress 'task' }
             compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
           }
@@ -105,7 +105,7 @@ jobs:
               worker.execute(() -> hands = HandLandmarker.createFromOptions(this,
                   HandLandmarker.HandLandmarkerOptions.builder()
                       .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand.task").build())
-                      .setRunningMode(RunningMode.IMAGE).setNumHands(1).build()));
+                      .setRunningMode(RunningMode.VIDEO).setNumHands(1).build()));
             }
 
             @Override protected void onResume() {
@@ -124,6 +124,8 @@ jobs:
                   Config c = new Config(session);
                   c.setUpdateMode(Config.UpdateMode.LATEST_CAMERA_IMAGE);
                   c.setFocusMode(Config.FocusMode.AUTO);
+                  c.setPlaneFindingMode(Config.PlaneFindingMode.DISABLED);
+                  c.setLightEstimationMode(Config.LightEstimationMode.DISABLED);
                   session.configure(c);
                 }
                 session.resume();
@@ -137,6 +139,109 @@ jobs:
               super.onPause();
               view.onPause();
               if (session != null) session.pause();
+            }
+
+
+            int page, skyTex;
+            boolean night;
+            String shown = "", entry = "0", op = "";
+            double acc;
+            long watchStart, watchTotal;
+            final Bitmap ui = Bitmap.createBitmap(512, 320, Bitmap.Config.ARGB_8888);
+            static final String[] KEYS = {"7","8","9","/","4","5","6","*","1","2","3","-","C","0","=","+"};
+
+            void tile(Canvas c, String label, float l, float t, float r, float b, float size) {
+              Paint p = new Paint(1);
+              p.setColor(0xff1d4666);
+              c.drawRoundRect(l, t, r, b, 16, 16, p);
+              p.setColor(-1);
+              p.setTextSize(size);
+              p.setTextAlign(Paint.Align.CENTER);
+              c.drawText(label, (l + r) / 2, (t + b) / 2 + size / 3, p);
+            }
+
+            String watch() {
+              long ms = watchTotal + (watchStart > 0 ? android.os.SystemClock.uptimeMillis() - watchStart : 0);
+              return String.format(java.util.Locale.US, "%02d:%02d", ms / 60000, ms / 1000 % 60);
+            }
+
+            void paintUi() {
+              String clock = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(new java.util.Date());
+              String state = page + " " + entry + (page == 1 ? clock : "") + (page == 3 ? watch() : "") + night;
+              GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, winTex);
+              if (state.equals(shown)) return;
+              shown = state;
+              Canvas c = new Canvas(ui);
+              c.drawColor(0xf20d2233);
+              Paint p = new Paint(1);
+              p.setColor(0xfff2b544);
+              p.setTextSize(34);
+              p.setTextAlign(Paint.Align.CENTER);
+              c.drawText("شاهين VR", 256, 46, p);
+              if (page != 0) tile(c, "رجوع", 12, 10, 120, 60, 26);
+              if (page == 0) {
+                tile(c, "الساعة", 16, 76, 248, 188, 40);
+                tile(c, "الحاسبة", 264, 76, 496, 188, 40);
+                tile(c, "ساعة إيقاف", 16, 200, 248, 308, 34);
+                tile(c, night ? "غرفتي" : "سما الليل", 264, 200, 496, 308, 34);
+              } else if (page == 1) {
+                tile(c, clock, 16, 90, 496, 300, 90);
+              } else if (page == 2) {
+                tile(c, entry, 16, 68, 496, 116, 34);
+                for (int i = 0; i < 16; i++) {
+                  float x = 16 + (i % 4) * 122, y = 122 + (i / 4) * 49;
+                  tile(c, KEYS[i], x, y, x + 114, y + 44, 30);
+                }
+              } else {
+                tile(c, watch(), 16, 80, 496, 210, 80);
+                tile(c, watchStart > 0 ? "وقّف" : "ابدأ", 264, 224, 496, 308, 36);
+                tile(c, "صفّر", 16, 224, 248, 308, 36);
+              }
+              GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, ui, 0);
+            }
+
+            void key(String k) {
+              if (k.equals("C")) { entry = "0"; op = ""; acc = 0; return; }
+              if ("0123456789".contains(k)) {
+                if (entry.equals("0")) entry = k;
+                else if (entry.length() < 14) entry += k;
+                return;
+              }
+              double v = Double.parseDouble(entry.isEmpty() ? String.valueOf(acc) : entry);
+              if (!entry.isEmpty()) {
+                if (op.equals("+")) acc += v;
+                else if (op.equals("-")) acc -= v;
+                else if (op.equals("*")) acc *= v;
+                else if (op.equals("/")) acc /= v;
+                else acc = v;
+              }
+              String shownValue = acc == Math.rint(acc) && Math.abs(acc) < 1e14 ? String.valueOf((long) acc) : String.valueOf(acc);
+              if (k.equals("=")) { entry = shownValue; op = ""; }
+              else { op = k; entry = ""; }
+            }
+
+            // returns false when the pinch should move the window
+            boolean tap(float x, float y) {
+              if (x < 0 || x > 512 || y < 0 || y > 320) return false;
+              if (y < 66) {
+                if (page != 0 && x < 130) { page = 0; return true; }
+                return false;
+              }
+              if (page == 0) {
+                boolean right = x > 256, low = y > 194;
+                if (!low) page = right ? 2 : 1;
+                else if (right) night = !night;
+                else page = 3;
+              } else if (page == 2 && y > 122) {
+                int i = (int) ((y - 122) / 49) * 4 + Math.min(3, (int) ((x - 16) / 122));
+                if (i >= 0 && i < 16) key(KEYS[i]);
+              } else if (page == 3 && y > 224) {
+                long now = android.os.SystemClock.uptimeMillis();
+                if (x < 256) { watchStart = 0; watchTotal = 0; }
+                else if (watchStart > 0) { watchTotal += now - watchStart; watchStart = 0; }
+                else watchStart = now;
+              }
+              return true;
             }
 
             static int program(String vs, String fs) {
@@ -170,18 +275,16 @@ jobs:
               winProg = program(vs, "precision mediump float;uniform sampler2D s;varying vec2 v;void main(){gl_FragColor=texture2D(s,v);}");
               camTex = texture(36197);
               winTex = texture(GLES20.GL_TEXTURE_2D);
-              Bitmap b = Bitmap.createBitmap(512, 320, Bitmap.Config.ARGB_8888);
-              Canvas cv = new Canvas(b);
-              cv.drawColor(0xff0d2233);
-              Paint t = new Paint(1);
-              t.setTextAlign(Paint.Align.CENTER);
-              t.setColor(0xfff2b544);
-              t.setTextSize(80);
-              cv.drawText("شاهين VR", 256, 140, t);
-              t.setColor(-1);
-              t.setTextSize(36);
-              cv.drawText("ضم أصابعك لتنقل النافذة", 256, 230, t);
-              GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, b, 0);
+              skyTex = texture(GLES20.GL_TEXTURE_2D);
+              Bitmap sky = Bitmap.createBitmap(1024, 512, Bitmap.Config.ARGB_8888);
+              Canvas sc = new Canvas(sky);
+              sc.drawColor(0xff081426);
+              Paint star = new Paint(1);
+              star.setColor(-1);
+              java.util.Random rnd = new java.util.Random(7);
+              for (int i = 0; i < 260; i++) sc.drawCircle(rnd.nextInt(1024), rnd.nextInt(512), 1 + rnd.nextFloat(), star);
+              GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, sky, 0);
+              shown = "";
             }
 
             public void onSurfaceChanged(GL10 g, int width, int height) {
@@ -200,7 +303,7 @@ jobs:
               GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
             }
 
-            static Bitmap bitmap(Image im) {
+            static byte[] nv21(Image im) {
               int iw = im.getWidth(), ih = im.getHeight(), n = iw * ih;
               byte[] out = new byte[n * 3 / 2];
               Image.Plane[] p = im.getPlanes();
@@ -214,25 +317,33 @@ jobs:
                   out[n++] = p[2].getBuffer().get(i);
                   out[n++] = p[1].getBuffer().get(i);
                 }
-              ByteArrayOutputStream o = new ByteArrayOutputStream();
-              new YuvImage(out, ImageFormat.NV21, iw, ih, null).compressToJpeg(new Rect(0, 0, iw, ih), 80, o);
-              return BitmapFactory.decodeByteArray(o.toByteArray(), 0, o.size());
+              return out;
             }
 
+            long lastTrack;
+
             void track(Frame f) {
-              if (hands == null || !busy.compareAndSet(false, true)) return;
+              long t = android.os.SystemClock.uptimeMillis();
+              if (hands == null || t - lastTrack < 80 || !busy.compareAndSet(false, true)) return;
+              lastTrack = t;
               try (Image im = f.acquireCameraImage()) {
-                Bitmap b = bitmap(im);
+                byte[] data = nv21(im);
+                int iw = im.getWidth(), ih = im.getHeight();
                 worker.execute(() -> {
                   try {
-                    var r = hands.detect(new BitmapImageBuilder(b).build()).landmarks();
+                    ByteArrayOutputStream o = new ByteArrayOutputStream();
+                    new YuvImage(data, ImageFormat.NV21, iw, ih, null).compressToJpeg(new Rect(0, 0, iw, ih), 70, o);
+                    BitmapFactory.Options opt = new BitmapFactory.Options();
+                    opt.inSampleSize = 2;
+                    Bitmap b = BitmapFactory.decodeByteArray(o.toByteArray(), 0, o.size(), opt);
+                    var r = hands.detectForVideo(new BitmapImageBuilder(b).build(), t).landmarks();
                     if (r.isEmpty()) hand = null;
                     else {
                       float[] a = new float[8];
                       int[] ids = {4, 8, 0, 9};
                       for (int i = 0; i < 4; i++) {
-                        a[i * 2] = r.get(0).get(ids[i]).x() * b.getWidth();
-                        a[i * 2 + 1] = r.get(0).get(ids[i]).y() * b.getHeight();
+                        a[i * 2] = r.get(0).get(ids[i]).x() * iw;
+                        a[i * 2 + 1] = r.get(0).get(ids[i]).y() * ih;
                       }
                       hand = a;
                     }
@@ -273,30 +384,54 @@ jobs:
                 }
 
                 boolean tracking = cam.getTrackingState() == TrackingState.TRACKING;
-                if (tracking && (anchor == null || (now && !pinch))) {
+                float[] res = new float[16];
+                boolean click = now && !pinch, move = false, visible = false;
+                pinch = now;
+                if (tracking && anchor != null) {
+                  float[] proj = new float[16], vm = new float[16], model = new float[16], mv = new float[16];
+                  cam.getProjectionMatrix(proj, 0, .05f, 50);
+                  cam.getViewMatrix(vm, 0);
+                  anchor.getPose().toMatrix(model, 0);
+                  Matrix.multiplyMM(mv, 0, vm, 0, model, 0);
+                  Matrix.multiplyMM(res, 0, proj, 0, mv, 0);
+                  visible = true;
+                }
+                if (click && visible) {
+                  float[] screen = new float[8], out = new float[4];
+                  boolean front = true;
+                  for (int i = 0; i < 4; i++) {
+                    Matrix.multiplyMV(out, 0, res, 0, new float[]{quad.get(i * 2), quad.get(i * 2 + 1), 0, 1}, 0);
+                    if (out[3] <= 0) front = false;
+                    screen[i * 2] = (out[0] / out[3] + 1) / 2 * (w / 2);
+                    screen[i * 2 + 1] = (1 - out[1] / out[3]) / 2 * h;
+                  }
+                  android.graphics.Matrix toUi = new android.graphics.Matrix();
+                  float[] hit = cursor.clone();
+                  if (front && toUi.setPolyToPoly(screen, 0, new float[]{0, 320, 512, 320, 0, 0, 512, 0}, 0, 4)) {
+                    toUi.mapPoints(hit);
+                    move = !tap(hit[0], hit[1]);
+                  } else move = true;
+                } else if (click) move = true;
+                if (tracking && (anchor == null || move)) {
                   Pose pose = cam.getDisplayOrientedPose();
                   float[] z = pose.getZAxis();
                   double yaw = Math.atan2(z[0], z[2]);
                   float[] pos = {pose.tx() - z[0] * 1.2f, pose.ty() - z[1] * 1.2f, pose.tz() - z[2] * 1.2f};
                   if (anchor != null) anchor.detach();
                   anchor = session.createAnchor(new Pose(pos, new float[]{0, (float) Math.sin(yaw / 2), 0, (float) Math.cos(yaw / 2)}));
+                  visible = false;
                 }
-                pinch = now;
 
-                float[] id = new float[16], proj = new float[16], vm = new float[16], model = new float[16], mvp = new float[16];
+                float[] id = new float[16];
                 Matrix.setIdentityM(id, 0);
+                GLES20.glEnable(GLES20.GL_BLEND);
+                GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+                paintUi();
                 for (int eye = 0; eye < 2; eye++) {
                   GLES20.glViewport(eye * w / 2, 0, w / 2, h);
-                  draw(camProg, 36197, camTex, ndc, camUv, id);
-                  if (tracking && anchor != null) {
-                    cam.getProjectionMatrix(proj, 0, .05f, 50);
-                    cam.getViewMatrix(vm, 0);
-                    anchor.getPose().toMatrix(model, 0);
-                    Matrix.multiplyMM(mvp, 0, vm, 0, model, 0);
-                    float[] res = new float[16];
-                    Matrix.multiplyMM(res, 0, proj, 0, mvp, 0);
-                    draw(winProg, GLES20.GL_TEXTURE_2D, winTex, quad, winUv, res);
-                  }
+                  if (night) draw(winProg, GLES20.GL_TEXTURE_2D, skyTex, ndc, winUv, id);
+                  else draw(camProg, 36197, camTex, ndc, camUv, id);
+                  if (visible) draw(winProg, GLES20.GL_TEXTURE_2D, winTex, quad, winUv, res);
                   if (cursor != null) {
                     int s = now ? 14 : 26;
                     GLES20.glEnable(GLES20.GL_SCISSOR_TEST);
