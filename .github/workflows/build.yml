@@ -98,14 +98,23 @@ jobs:
               view.setEGLContextClientVersion(2);
               view.setPreserveEGLContextOnPause(true);
               view.setRenderer(this);
+              android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+              int longSide = Math.max(dm.widthPixels, dm.heightPixels), shortSide = Math.min(dm.widthPixels, dm.heightPixels);
+              view.getHolder().setFixedSize(1600, 1600 * shortSide / longSide);
               setContentView(view);
               getWindow().addFlags(128);
               getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
                   | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
-              worker.execute(() -> hands = HandLandmarker.createFromOptions(this,
-                  HandLandmarker.HandLandmarkerOptions.builder()
-                      .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand.task").build())
-                      .setRunningMode(RunningMode.VIDEO).setNumHands(1).build()));
+              worker.execute(() -> {
+                try { hands = load(com.google.mediapipe.tasks.core.Delegate.GPU); }
+                catch (Exception e) { hands = load(com.google.mediapipe.tasks.core.Delegate.CPU); }
+              });
+            }
+
+            HandLandmarker load(com.google.mediapipe.tasks.core.Delegate d) {
+              return HandLandmarker.createFromOptions(this, HandLandmarker.HandLandmarkerOptions.builder()
+                  .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand.task").setDelegate(d).build())
+                  .setRunningMode(RunningMode.VIDEO).setNumHands(1).build());
             }
 
             @Override protected void onResume() {
@@ -122,7 +131,7 @@ jobs:
                   }
                   session = new Session(this);
                   Config c = new Config(session);
-                  c.setUpdateMode(Config.UpdateMode.LATEST_CAMERA_IMAGE);
+                  c.setUpdateMode(Config.UpdateMode.BLOCKING);
                   c.setFocusMode(Config.FocusMode.AUTO);
                   c.setPlaneFindingMode(Config.PlaneFindingMode.DISABLED);
                   c.setLightEstimationMode(Config.LightEstimationMode.DISABLED);
@@ -303,39 +312,44 @@ jobs:
               GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
             }
 
-            static byte[] nv21(Image im) {
-              int iw = im.getWidth(), ih = im.getHeight(), n = iw * ih;
-              byte[] out = new byte[n * 3 / 2];
-              Image.Plane[] p = im.getPlanes();
-              for (int y = 0; y < ih; y++) {
-                p[0].getBuffer().position(y * p[0].getRowStride());
-                p[0].getBuffer().get(out, y * iw, iw);
-              }
-              for (int y = 0; y < ih / 2; y++)
-                for (int x = 0; x < iw / 2; x++) {
-                  int i = y * p[1].getRowStride() + x * p[1].getPixelStride();
-                  out[n++] = p[2].getBuffer().get(i);
-                  out[n++] = p[1].getBuffer().get(i);
-                }
+            static byte[] plane(Image.Plane p) {
+              ByteBuffer b = p.getBuffer();
+              byte[] out = new byte[b.remaining()];
+              b.get(out);
               return out;
             }
+
+            // half size colour picture straight from the camera planes, no JPEG step
+            static Bitmap small(byte[] y, byte[] u, byte[] v, int iw, int ih, int yRow, int cRow, int cStep) {
+              int ow = iw / 2, oh = ih / 2;
+              int[] px = new int[ow * oh];
+              for (int j = 0; j < oh; j++)
+                for (int i = 0; i < ow; i++) {
+                  int c = y[j * 2 * yRow + i * 2] & 255, k = j * cRow + i * cStep;
+                  int d = (u[k] & 255) - 128, e = (v[k] & 255) - 128;
+                  int r = c + ((359 * e) >> 8), g = c - ((88 * d + 183 * e) >> 8), bl = c + ((454 * d) >> 8);
+                  px[j * ow + i] = 0xff000000 | (Math.max(0, Math.min(255, r)) << 16)
+                      | (Math.max(0, Math.min(255, g)) << 8) | Math.max(0, Math.min(255, bl));
+                }
+              return Bitmap.createBitmap(px, ow, oh, Bitmap.Config.ARGB_8888);
+            }
+
+            float[] smooth;
 
             long lastTrack;
 
             void track(Frame f) {
               long t = android.os.SystemClock.uptimeMillis();
-              if (hands == null || t - lastTrack < 80 || !busy.compareAndSet(false, true)) return;
+              if (hands == null || t - lastTrack < 50 || !busy.compareAndSet(false, true)) return;
               lastTrack = t;
               try (Image im = f.acquireCameraImage()) {
-                byte[] data = nv21(im);
+                Image.Plane[] pl = im.getPlanes();
+                byte[] y = plane(pl[0]), u = plane(pl[1]), v = plane(pl[2]);
+                int yRow = pl[0].getRowStride(), cRow = pl[1].getRowStride(), cStep = pl[1].getPixelStride();
                 int iw = im.getWidth(), ih = im.getHeight();
                 worker.execute(() -> {
                   try {
-                    ByteArrayOutputStream o = new ByteArrayOutputStream();
-                    new YuvImage(data, ImageFormat.NV21, iw, ih, null).compressToJpeg(new Rect(0, 0, iw, ih), 70, o);
-                    BitmapFactory.Options opt = new BitmapFactory.Options();
-                    opt.inSampleSize = 2;
-                    Bitmap b = BitmapFactory.decodeByteArray(o.toByteArray(), 0, o.size(), opt);
+                    Bitmap b = small(y, u, v, iw, ih, yRow, cRow, cStep);
                     var r = hands.detectForVideo(new BitmapImageBuilder(b).build(), t).landmarks();
                     if (r.isEmpty()) hand = null;
                     else {
@@ -380,8 +394,14 @@ jobs:
                   for (int i = 0; i < 8; i++) q[i] = out.get(i);
                   double ratio = Math.hypot(q[0] - q[2], q[1] - q[3]) / Math.hypot(q[4] - q[6], q[5] - q[7]);
                   now = ratio < (pinch ? .45 : .3);
-                  cursor = new float[]{(q[0] + q[2]) / 2, (q[1] + q[3]) / 2};
+                  float tx = (q[0] + q[2]) / 2, ty = (q[1] + q[3]) / 2;
+                  if (smooth == null) smooth = new float[]{tx, ty};
+                  smooth[0] += (tx - smooth[0]) * .5f;
+                  smooth[1] += (ty - smooth[1]) * .5f;
+                  cursor = smooth.clone();
                 }
+
+                if (a == null) smooth = null;
 
                 boolean tracking = cam.getTrackingState() == TrackingState.TRACKING;
                 float[] res = new float[16];
