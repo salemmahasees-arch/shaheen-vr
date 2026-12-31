@@ -38,6 +38,7 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <uses-permission android:name="android.permission.CAMERA"/>
+            <queries><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent></queries>
             <uses-feature android:name="android.hardware.camera.ar" android:required="true"/>
             <application android:label="شاهين VR" android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
               <meta-data android:name="com.google.ar.core" android:value="required"/>
@@ -133,7 +134,7 @@ jobs:
                   Config c = new Config(session);
                   c.setUpdateMode(Config.UpdateMode.BLOCKING);
                   c.setFocusMode(Config.FocusMode.AUTO);
-                  c.setPlaneFindingMode(Config.PlaneFindingMode.DISABLED);
+                  c.setPlaneFindingMode(Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL);
                   c.setLightEstimationMode(Config.LightEstimationMode.DISABLED);
                   session.configure(c);
                 }
@@ -174,13 +175,88 @@ jobs:
               return String.format(java.util.Locale.US, "%02d:%02d", ms / 60000, ms / 1000 % 60);
             }
 
+            java.util.List<android.content.pm.ResolveInfo> apps;
+            int appPage;
+            boolean dragging;
+            float dragDist;
+            Pose dragPose;
+
+            void loadApps() {
+              if (apps != null) return;
+              android.content.Intent q = new android.content.Intent(android.content.Intent.ACTION_MAIN)
+                  .addCategory(android.content.Intent.CATEGORY_LAUNCHER);
+              apps = getPackageManager().queryIntentActivities(q, 0);
+              apps.sort((a, b) -> a.loadLabel(getPackageManager()).toString()
+                  .compareToIgnoreCase(b.loadLabel(getPackageManager()).toString()));
+            }
+
+            void open(android.content.Intent i) {
+              runOnUiThread(() -> {
+                try { startActivity(i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)); }
+                catch (Exception e) { Toast.makeText(this, "ما قدرت أفتحه", Toast.LENGTH_SHORT).show(); }
+              });
+            }
+
+            void dock(Canvas c, String clock) {
+              Paint p = new Paint(1);
+              p.setColor(0xe6333a42);
+              c.drawRoundRect(4, 96, 508, 226, 40, 40, p);
+              p.setColor(-1);
+              p.setTextAlign(Paint.Align.CENTER);
+              p.setTextSize(30);
+              c.drawText(clock.substring(0, 5), 62, 158, p);
+              p.setTextSize(18);
+              p.setColor(0xffb8c0c8);
+              int battery = ((android.os.BatteryManager) getSystemService(BATTERY_SERVICE)).getIntProperty(4);
+              c.drawText("البطارية " + battery + "%", 62, 190, p);
+              String[] icons = {"▶", "◎", "▦", "•••"}, names = {"YouTube", "المتصفح", "التطبيقات", "المزيد"};
+              int[] colors = {0xffe53935, 0xff1e88e5, 0xfff57c00, 0xff78909c};
+              for (int i = 0; i < 4; i++) {
+                float x = 128 + i * 94;
+                p.setColor(colors[i]);
+                c.drawRoundRect(x + 10, 112, x + 82, 184, 18, 18, p);
+                p.setColor(-1);
+                p.setTextSize(34);
+                c.drawText(icons[i], x + 46, 160, p);
+                p.setTextSize(18);
+                c.drawText(names[i], x + 46, 212, p);
+              }
+              p.setColor(0xe6ffffff);
+              c.drawRoundRect(166, 256, 346, 274, 9, 9, p);
+            }
+
+            void appGrid(Canvas c) {
+              loadApps();
+              Paint p = new Paint(1);
+              p.setColor(-1);
+              p.setTextSize(17);
+              p.setTextAlign(Paint.Align.CENTER);
+              for (int i = 0; i < 8 && appPage * 8 + i < apps.size(); i++) {
+                android.content.pm.ResolveInfo r = apps.get(appPage * 8 + i);
+                int x = 16 + (i % 4) * 120, y = 76 + (i / 4) * 94;
+                android.graphics.drawable.Drawable d = r.loadIcon(getPackageManager());
+                d.setBounds(x + 30, y, x + 90, y + 60);
+                d.draw(c);
+                String n = r.loadLabel(getPackageManager()).toString();
+                c.drawText(n.length() > 13 ? n.substring(0, 12) + "…" : n, x + 60, y + 80, p);
+              }
+              tile(c, "السابق", 16, 268, 248, 312, 24);
+              tile(c, "التالي", 264, 268, 496, 312, 24);
+            }
+
             void paintUi() {
               String clock = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(new java.util.Date());
-              String state = page + " " + entry + (page == 1 ? clock : "") + (page == 3 ? watch() : "") + night;
+              String state = page + " " + entry + (page == 1 ? clock : "") + (page == 3 ? watch() : "") + night + appPage;
               GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, winTex);
               if (state.equals(shown)) return;
               shown = state;
               Canvas c = new Canvas(ui);
+              c.drawColor(0, PorterDuff.Mode.CLEAR);
+              if (page == 0) {
+                dock(c, clock);
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, ui, 0);
+                return;
+              }
               c.drawColor(0xf20d2233);
               Paint p = new Paint(1);
               p.setColor(0xfff2b544);
@@ -188,7 +264,8 @@ jobs:
               p.setTextAlign(Paint.Align.CENTER);
               c.drawText("شاهين VR", 256, 46, p);
               if (page != 0) tile(c, "رجوع", 12, 10, 120, 60, 26);
-              if (page == 0) {
+              if (page == 4) appGrid(c);
+              else if (page == 5) {
                 tile(c, "الساعة", 16, 76, 248, 188, 40);
                 tile(c, "الحاسبة", 264, 76, 496, 188, 40);
                 tile(c, "ساعة إيقاف", 16, 200, 248, 308, 34);
@@ -231,12 +308,36 @@ jobs:
 
             // returns false when the pinch should move the window
             boolean tap(float x, float y) {
-              if (x < 0 || x > 512 || y < 0 || y > 320) return false;
+              if (x < 0 || x > 512 || y < 0 || y > 320) return true;
+              if (page == 0) {
+                if (y > 240 && x > 150 && x < 362) return false;
+                if (y < 96 || y > 226 || x < 128) return true;
+                int i = (int) ((x - 128) / 94);
+                if (i == 0) {
+                  android.content.Intent yt = getPackageManager().getLaunchIntentForPackage("com.google.android.youtube");
+                  open(yt != null ? yt : new android.content.Intent("android.intent.action.VIEW", android.net.Uri.parse("https://youtube.com")));
+                } else if (i == 1) open(new android.content.Intent("android.intent.action.VIEW", android.net.Uri.parse("https://google.com")));
+                else if (i == 2) page = 4;
+                else if (i == 3) page = 5;
+                return true;
+              }
               if (y < 66) {
-                if (page != 0 && x < 130) { page = 0; return true; }
+                if (x < 130) { page = 0; return true; }
                 return false;
               }
-              if (page == 0) {
+              if (page == 4) {
+                loadApps();
+                if (y > 262) {
+                  if (x < 256) appPage = Math.max(0, appPage - 1);
+                  else if ((appPage + 1) * 8 < apps.size()) appPage++;
+                } else {
+                  int i = appPage * 8 + (y > 170 ? 4 : 0) + Math.max(0, Math.min(3, (int) ((x - 16) / 120)));
+                  if (i < apps.size()) {
+                    android.content.pm.ActivityInfo info = apps.get(i).activityInfo;
+                    open(new android.content.Intent("android.intent.action.MAIN").setClassName(info.packageName, info.name));
+                  }
+                }
+              } else if (page == 5) {
                 boolean right = x > 256, low = y > 194;
                 if (!low) page = right ? 2 : 1;
                 else if (right) night = !night;
@@ -407,11 +508,45 @@ jobs:
                 float[] res = new float[16];
                 boolean click = now && !pinch, move = false, visible = false;
                 pinch = now;
+                if (dragging && !now) {
+                  dragging = false;
+                  if (tracking && dragPose != null) {
+                    if (anchor != null) anchor.detach();
+                    anchor = session.createAnchor(dragPose);
+                  }
+                }
                 if (tracking && anchor != null) {
                   float[] proj = new float[16], vm = new float[16], model = new float[16], mv = new float[16];
                   cam.getProjectionMatrix(proj, 0, .05f, 50);
                   cam.getViewMatrix(vm, 0);
-                  anchor.getPose().toMatrix(model, 0);
+                  Pose shownAt = anchor.getPose();
+                  if (dragging && cursor != null) {
+                    float[] vp = new float[16], inv = new float[16], far = new float[4];
+                    Matrix.multiplyMM(vp, 0, proj, 0, vm, 0);
+                    Matrix.invertM(inv, 0, vp, 0);
+                    Matrix.multiplyMV(far, 0, inv, 0, new float[]{cursor[0] / (w / 2) * 2 - 1, 1 - cursor[1] / h * 2, 1, 1}, 0);
+                    Pose eyeAt = cam.getPose();
+                    float dx = far[0] / far[3] - eyeAt.tx(), dy = far[1] / far[3] - eyeAt.ty(), dz = far[2] / far[3] - eyeAt.tz();
+                    float len = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
+                    double face = Math.atan2(-dx, -dz); // turn the window toward the viewer
+                    dragPose = new Pose(new float[]{eyeAt.tx() + dx / len * dragDist, eyeAt.ty() + dy / len * dragDist, eyeAt.tz() + dz / len * dragDist},
+                        new float[]{0, (float) Math.sin(face / 2), 0, (float) Math.cos(face / 2)});
+                    for (HitResult hr : f.hitTest(cursor[0], cursor[1])) {
+                      if (!(hr.getTrackable() instanceof Plane)) continue;
+                      Plane surface = (Plane) hr.getTrackable();
+                      Pose on = hr.getHitPose();
+                      if (!surface.isPoseInPolygon(on)) continue;
+                      float lift = surface.getType() == Plane.Type.HORIZONTAL_UPWARD_FACING ? .25f : 0;
+                      float bx = eyeAt.tx() - on.tx(), bz = eyeAt.tz() - on.tz();
+                      float bl = Math.max(.01f, (float) Math.sqrt(bx * bx + bz * bz));
+                      double turn = Math.atan2(bx, bz);
+                      dragPose = new Pose(new float[]{on.tx() + bx / bl * .05f, on.ty() + lift, on.tz() + bz / bl * .05f},
+                          new float[]{0, (float) Math.sin(turn / 2), 0, (float) Math.cos(turn / 2)});
+                      break;
+                    }
+                    shownAt = dragPose;
+                  }
+                  shownAt.toMatrix(model, 0);
                   Matrix.multiplyMM(mv, 0, vm, 0, model, 0);
                   Matrix.multiplyMM(res, 0, proj, 0, mv, 0);
                   visible = true;
@@ -430,7 +565,20 @@ jobs:
                   if (front && toUi.setPolyToPoly(screen, 0, new float[]{0, 320, 512, 320, 0, 0, 512, 0}, 0, 4)) {
                     toUi.mapPoints(hit);
                     move = !tap(hit[0], hit[1]);
-                  } else move = true;
+                  }
+                  boolean away = !front;
+                  if (front) {
+                    float minX = Math.min(screen[0], screen[4]), maxX = Math.max(screen[2], screen[6]);
+                    away = maxX < 0 || minX > w / 2;
+                  }
+                  if (away) move = true;
+                  else if (move) {
+                    move = false;
+                    Pose at = anchor.getPose(), me = cam.getPose();
+                    dragDist = (float) Math.sqrt(Math.pow(at.tx() - me.tx(), 2) + Math.pow(at.ty() - me.ty(), 2) + Math.pow(at.tz() - me.tz(), 2));
+                    dragPose = at;
+                    dragging = true;
+                  }
                 } else if (click) move = true;
                 if (tracking && (anchor == null || move)) {
                   Pose pose = cam.getDisplayOrientedPose();
