@@ -14,6 +14,9 @@ jobs:
         run: |
           mkdir -p app/src/main/java/com/shaheen/vr app/src/main/assets
           curl -fL -o app/src/main/assets/hand.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+          for n in cinema_hall theater_01; do
+            curl -fL -A shaheen-vr -o app/src/main/assets/$n.jpg "https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Tonemapped%20JPG/$n.jpg"
+          done
           cat > settings.gradle <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
@@ -159,8 +162,7 @@ jobs:
             }
 
 
-            int page, skyTex;
-            boolean night;
+            int page;
             String shown = "", entry = "0", op = "";
             double acc;
             long watchStart, watchTotal;
@@ -169,12 +171,51 @@ jobs:
 
             void tile(Canvas c, String label, float l, float t, float r, float b, float size) {
               Paint p = new Paint(1);
-              p.setColor(0xff1d4666);
-              c.drawRoundRect(l, t, r, b, 16, 16, p);
+              p.setColor(label.equals("=") ? 0xff0a84ff : 0x2effffff);
+              float radius = Math.min(r - l, b - t) * .36f;
+              c.drawRoundRect(l, t, r, b, radius, radius, p);
               p.setColor(-1);
-              p.setTextSize(size);
+              p.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+              p.setTextSize(size * .82f);
               p.setTextAlign(Paint.Align.CENTER);
-              c.drawText(label, (l + r) / 2, (t + b) / 2 + size / 3, p);
+              c.drawText(label, (l + r) / 2, (t + b) / 2 - (p.ascent() + p.descent()) / 2, p);
+            }
+
+            void glass(Canvas c, float l, float t, float r, float b, float radius) {
+              Paint p = new Paint(1);
+              p.setShader(new LinearGradient(0, t, 0, b, 0xe63a3a3e, 0xe61c1c1e, Shader.TileMode.CLAMP));
+              c.drawRoundRect(l, t, r, b, radius, radius, p);
+              p.setShader(null);
+              p.setStyle(Paint.Style.STROKE);
+              p.setStrokeWidth(1.5f);
+              p.setColor(0x55ffffff);
+              c.drawRoundRect(l + 1, t + 1, r - 1, b - 1, radius, radius, p);
+            }
+
+            void icon(Canvas c, int kind, float x, float y) {
+              int[][] colors = {{0xffff6961, 0xffd70015}, {0xff64d2ff, 0xff0a6cff}, {0xffffb340, 0xffff6a00}, {0xffa1a1a8, 0xff5a5a60}};
+              Paint p = new Paint(1);
+              p.setShader(new LinearGradient(0, y, 0, y + 70, colors[kind][0], colors[kind][1], Shader.TileMode.CLAMP));
+              c.drawRoundRect(x, y, x + 70, y + 70, 20, 20, p);
+              p.setShader(null);
+              p.setColor(-1);
+              float mx = x + 35, my = y + 35;
+              if (kind == 0) {
+                Path t = new Path();
+                t.moveTo(mx - 11, my - 16); t.lineTo(mx + 17, my); t.lineTo(mx - 11, my + 16); t.close();
+                c.drawPath(t, p);
+              } else if (kind == 1) {
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(3);
+                c.drawCircle(mx, my, 21, p);
+                c.drawOval(mx - 9, my - 21, mx + 9, my + 21, p);
+                c.drawLine(mx - 21, my, mx + 21, my, p);
+              } else if (kind == 2) {
+                for (int i = 0; i < 4; i++) {
+                  float px = mx - 20 + (i % 2) * 23, py = my - 20 + (i / 2) * 23;
+                  c.drawRoundRect(px, py, px + 17, py + 17, 5, 5, p);
+                }
+              } else for (int i = -1; i <= 1; i++) c.drawCircle(mx + i * 17, my, 5.5f, p);
             }
 
             String watch() {
@@ -205,9 +246,9 @@ jobs:
             }
 
             void dock(Canvas c, String clock) {
+              glass(c, 4, 96, 508, 228, 48);
               Paint p = new Paint(1);
-              p.setColor(0xe6333a42);
-              c.drawRoundRect(4, 96, 508, 226, 40, 40, p);
+              p.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
               p.setColor(-1);
               p.setTextAlign(Paint.Align.CENTER);
               p.setTextSize(30);
@@ -216,17 +257,13 @@ jobs:
               p.setColor(0xffb8c0c8);
               int battery = ((android.os.BatteryManager) getSystemService(BATTERY_SERVICE)).getIntProperty(4);
               c.drawText("البطارية " + battery + "%", 62, 190, p);
-              String[] icons = {"▶", "◎", "▦", "•••"}, names = {"YouTube", "المتصفح", "التطبيقات", "المزيد"};
-              int[] colors = {0xffe53935, 0xff1e88e5, 0xfff57c00, 0xff78909c};
+              String[] names = {"YouTube", "المتصفح", "التطبيقات", "المزيد"};
+              p.setTextSize(16);
               for (int i = 0; i < 4; i++) {
                 float x = 128 + i * 94;
-                p.setColor(colors[i]);
-                c.drawRoundRect(x + 10, 112, x + 82, 184, 18, 18, p);
+                icon(c, i, x + 11, 110);
                 p.setColor(-1);
-                p.setTextSize(34);
-                c.drawText(icons[i], x + 46, 160, p);
-                p.setTextSize(18);
-                c.drawText(names[i], x + 46, 212, p);
+                c.drawText(names[i], x + 46, 207, p);
               }
               p.setColor(0xe6ffffff);
               c.drawRoundRect(166, 256, 346, 274, 9, 9, p);
@@ -407,7 +444,7 @@ jobs:
 
             void paintUi() {
               String clock = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(new java.util.Date());
-              String state = page + " " + entry + (page == 1 ? clock : "") + (page == 3 ? watch() : "") + night + appPage;
+              String state = page + " " + entry + (page == 1 ? clock : "") + (page == 3 ? watch() : "") + scene + appPage;
               GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, winTex);
               if (state.equals(shown)) return;
               shown = state;
@@ -418,10 +455,11 @@ jobs:
                 GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, ui, 0);
                 return;
               }
-              c.drawColor(0xf20d2233);
+              glass(c, 2, 2, 510, 318, 36);
               Paint p = new Paint(1);
-              p.setColor(0xfff2b544);
-              p.setTextSize(34);
+              p.setColor(-1);
+              p.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+              p.setTextSize(28);
               p.setTextAlign(Paint.Align.CENTER);
               c.drawText("شاهين VR", 256, 46, p);
               if (page != 0) tile(c, "رجوع", 12, 10, 120, 60, 26);
@@ -433,7 +471,7 @@ jobs:
                 tile(c, "الساعة", 16, 76, 248, 188, 40);
                 tile(c, "الحاسبة", 264, 76, 496, 188, 40);
                 tile(c, "ساعة إيقاف", 16, 200, 248, 308, 34);
-                tile(c, night ? "غرفتي" : "سما الليل", 264, 200, 496, 308, 34);
+                tile(c, scene == 0 ? "صالة سينما" : scene == 1 ? "مسرح" : "غرفتي", 264, 200, 496, 308, 34);
               } else if (page == 1) {
                 tile(c, clock, 16, 90, 496, 300, 90);
               } else if (page == 2) {
@@ -528,7 +566,7 @@ jobs:
               } else if (page == 5) {
                 boolean right = x > 256, low = y > 194;
                 if (!low) page = right ? 2 : 1;
-                else if (right) night = !night;
+                else if (right) scene = (scene + 1) % 3;
                 else page = 3;
               } else if (page == 2 && y > 122) {
                 int i = (int) ((y - 122) / 49) * 4 + Math.min(3, (int) ((x - 16) / 122));
@@ -540,6 +578,37 @@ jobs:
                 else watchStart = now;
               }
               return true;
+            }
+
+            int sceneProg, scene;
+            int[] sceneTex;
+
+            int photo(String name) {
+              int id = texture(GLES20.GL_TEXTURE_2D);
+              try (java.io.InputStream in = getAssets().open(name)) {
+                BitmapFactory.Options o = new BitmapFactory.Options();
+                o.inSampleSize = 2;
+                Bitmap b = BitmapFactory.decodeStream(in, null, o);
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, b, 0);
+                b.recycle();
+              } catch (Exception e) { android.util.Log.e("shaheen", name, e); }
+              return id;
+            }
+
+            void drawScene(Camera cam) {
+              float[] proj = new float[16], vm = new float[16], vp = new float[16], inv = new float[16];
+              cam.getProjectionMatrix(proj, 0, .05f, 50);
+              cam.getViewMatrix(vm, 0);
+              vm[12] = 0; vm[13] = 0; vm[14] = 0;
+              Matrix.multiplyMM(vp, 0, proj, 0, vm, 0);
+              Matrix.invertM(inv, 0, vp, 0);
+              GLES20.glUseProgram(sceneProg);
+              GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sceneTex[scene - 1]);
+              GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(sceneProg, "inv"), 1, false, inv, 0);
+              GLES20.glDisableVertexAttribArray(1);
+              GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, ndc);
+              GLES20.glEnableVertexAttribArray(0);
+              GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
             }
 
             static int program(String vs, String fs) {
@@ -574,15 +643,11 @@ jobs:
               camTex = texture(36197);
               winTex = texture(GLES20.GL_TEXTURE_2D);
               createWeb();
-              skyTex = texture(GLES20.GL_TEXTURE_2D);
-              Bitmap sky = Bitmap.createBitmap(1024, 512, Bitmap.Config.ARGB_8888);
-              Canvas sc = new Canvas(sky);
-              sc.drawColor(0xff081426);
-              Paint star = new Paint(1);
-              star.setColor(-1);
-              java.util.Random rnd = new java.util.Random(7);
-              for (int i = 0; i < 260; i++) sc.drawCircle(rnd.nextInt(1024), rnd.nextInt(512), 1 + rnd.nextFloat(), star);
-              GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, sky, 0);
+              sceneTex = new int[]{photo("cinema_hall.jpg"), photo("theater_01.jpg")};
+              sceneProg = program("attribute vec2 p;varying vec2 q;void main(){q=p;gl_Position=vec4(p,0.0,1.0);}",
+                  "precision highp float;uniform sampler2D s;uniform mat4 inv;varying vec2 q;void main(){"
+                  + "vec4 w=inv*vec4(q,1.0,1.0);vec3 d=normalize(w.xyz/w.w);"
+                  + "gl_FragColor=texture2D(s,vec2(atan(d.x,-d.z)/6.2831853+0.5,acos(d.y)/3.14159265));}");
               shown = "";
             }
 
@@ -804,7 +869,7 @@ jobs:
                 paintUi();
                 for (int eye = 0; eye < 2; eye++) {
                   GLES20.glViewport(eye * w / 2, 0, w / 2, h);
-                  if (night) draw(winProg, GLES20.GL_TEXTURE_2D, skyTex, ndc, winUv, id);
+                  if (scene > 0 && !scanning) drawScene(cam);
                   else draw(camProg, 36197, camTex, ndc, camUv, id);
                   if ((scanning || dragging) && tracking) drawSurfaces(cam);
                   if (!scanning && visible) draw(winProg, GLES20.GL_TEXTURE_2D, winTex, quad, winUv, res);
