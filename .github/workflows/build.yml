@@ -800,6 +800,167 @@ jobs:
             }
           }
           EOF
+      - name: Patch apps and walls
+        run: |
+          python3 - <<'EOF'
+          path = 'app/src/main/java/com/shaheen/vr/Main.java'
+          s = open(path, encoding='utf-8').read()
+
+          def rep(old, new):
+              global s
+              assert s.count(old) == 1, 'anchor not found: ' + old
+              s = s.replace(old, new)
+
+          def cut(start, end, new):
+              global s
+              assert s.count(start) == 1, 'anchor not found: ' + start
+              a = s.index(start)
+              b = s.index(end, a) + len(end)
+              s = s[:a] + new + s[b:]
+
+          # ---------- apps through Shizuku ----------
+          rep('float scale = 1;', r'''float scale = 1, lastScale = 1;
+          volatile String appPkg;
+          float downX, downY;
+          final ExecutorService shell = Executors.newSingleThreadExecutor();
+
+          boolean shizukuOk() {
+            try { return rikka.shizuku.Shizuku.pingBinder() && rikka.shizuku.Shizuku.checkSelfPermission() == 0; }
+            catch (Exception e) { return false; }
+          }
+
+          String sh(String cmd) {
+            try {
+              java.lang.reflect.Method m = rikka.shizuku.Shizuku.class.getDeclaredMethod("newProcess", String[].class, String[].class, String.class);
+              m.setAccessible(true);
+              Process p = (Process) m.invoke(null, new String[]{"sh", "-c", cmd + " 2>&1"}, null, null);
+              java.io.InputStream in = p.getInputStream();
+              ByteArrayOutputStream out = new ByteArrayOutputStream();
+              byte[] buf = new byte[1024];
+              for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+              p.waitFor();
+              return out.toString();
+            } catch (Exception e) { return "Error: " + e; }
+          }
+
+          void launch(android.content.pm.ActivityInfo a) {
+            if (display == null || a.packageName.equals(getPackageName())) return;
+            int id = display.getDisplay().getDisplayId();
+            String old = appPkg;
+            appPkg = a.packageName;
+            page = 6;
+            runOnUiThread(() -> { if (screen2 != null) screen2.hide(); });
+            shell.execute(() -> {
+              if (old != null) sh("am force-stop " + old);
+              sh("am force-stop " + a.packageName);
+              String out = sh("am start --display " + id + " -f 0x18000000 -n '" + a.packageName + "/" + a.name + "'");
+              if (out.contains("Error") || out.contains("Exception"))
+                runOnUiThread(() -> Toast.makeText(this, out.substring(0, Math.min(250, out.length())), Toast.LENGTH_LONG).show());
+            });
+          }
+
+          void closeApp() {
+            String old = appPkg;
+            if (old == null) return;
+            appPkg = null;
+            shell.execute(() -> sh("am force-stop " + old));
+            runOnUiThread(() -> { if (screen2 != null) screen2.show(); });
+          }
+
+          // push the window out of any detected surface it would sink into
+          Pose collide(Pose p, Pose eye) {
+            float[][] pts = {{0, 0, 0}, {-.4f, -.25f, 0}, {.4f, -.25f, 0}, {-.4f, .25f, 0}, {.4f, .25f, 0}};
+            for (int pass = 0; pass < 2; pass++)
+              for (Plane pl : session.getAllTrackables(Plane.class)) {
+                if (pl.getTrackingState() != TrackingState.TRACKING || pl.getSubsumedBy() != null) continue;
+                Pose c = pl.getCenterPose();
+                float[] n = c.getYAxis();
+                float e = n[0] * (eye.tx() - c.tx()) + n[1] * (eye.ty() - c.ty()) + n[2] * (eye.tz() - c.tz());
+                if (e < 0) { n = new float[]{-n[0], -n[1], -n[2]}; e = -e; }
+                float push = 0;
+                for (float[] k : pts) {
+                  float[] q = p.transformPoint(new float[]{k[0] * scale, k[1] * scale, 0});
+                  float d = n[0] * (q[0] - c.tx()) + n[1] * (q[1] - c.ty()) + n[2] * (q[2] - c.tz());
+                  if (d >= .02f) continue;
+                  float t = e / Math.max(.001f, e - d);
+                  Pose cross = new Pose(new float[]{eye.tx() + (q[0] - eye.tx()) * t, eye.ty() + (q[1] - eye.ty()) * t,
+                      eye.tz() + (q[2] - eye.tz()) * t}, c.getRotationQuaternion());
+                  if (pl.isPoseInPolygon(cross)) push = Math.max(push, .02f - d);
+                }
+                if (push > 0) p = new Pose(new float[]{p.tx() + n[0] * push, p.ty() + n[1] * push, p.tz() + n[2] * push},
+                    p.getRotationQuaternion());
+              }
+            return p;
+          }''')
+
+          rep('screen2.show();\n', 'screen2.show();\n      appPkg = null;\n')
+          rep('runOnUiThread(() -> { if (web != null) web.loadUrl(url); });',
+              'closeApp();\n    runOnUiThread(() -> { if (web != null) web.loadUrl(url); });')
+          rep('float px = x / 512 * 1280, py = (y - 66) / 254 * 636;', r'''float px = x / 512 * 1280, py = (y - 66) / 254 * 636;
+              if (appPkg != null) {
+                if (action == 0) { downX = px; downY = py; }
+                else if (action == 1 && display != null) {
+                  int id = display.getDisplay().getDisplayId();
+                  long ms = Math.max(50, now - begun);
+                  String cmd = Math.hypot(px - downX, py - downY) < 30 && ms < 500
+                      ? "tap " + (int) downX + " " + (int) downY
+                      : "swipe " + (int) downX + " " + (int) downY + " " + (int) px + " " + (int) py + " " + ms;
+                  shell.execute(() -> sh("input -d " + id + " " + cmd));
+                }
+                return;
+              }''')
+
+          cut('if (pkg.contains("youtube")) browse(', 'Toast.LENGTH_SHORT).show());', r'''if (shizukuOk()) launch(apps.get(i).activityInfo);
+                    else if (pkg.contains("youtube")) browse("https://m.youtube.com");
+                    else if (pkg.contains("chrome") || pkg.contains("browser")) browse("https://www.google.com");
+                    else runOnUiThread(() -> Toast.makeText(this, "شغّل Shizuku واربطه من القائمة", Toast.LENGTH_SHORT).show());''')
+
+          rep('if (x < 124) { page = 0; ', 'if (x < 124) { page = 0; closeApp(); ')
+          rep('else if (page == 6 && x < 196) runOnUiThread(',
+              'else if (page == 6 && x < 196 && appPkg != null) { int id = display.getDisplay().getDisplayId(); shell.execute(() -> sh("input -d " + id + " keyevent 4")); }\n      else if (page == 6 && x < 196) runOnUiThread(')
+
+          # ---------- surfaces ----------
+          rep('c.setFocusMode(Config.FocusMode.AUTO);',
+              'c.setFocusMode(Config.FocusMode.AUTO);\n        if (session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) c.setDepthMode(Config.DepthMode.AUTOMATIC);')
+
+          cut('for (HitResult hr : f.hitTest(cursor[0], cursor[1])) {', 'shownAt = dragPose;', r'''for (HitResult hr : f.hitTest(cursor[0], cursor[1])) {
+                    if (hr.getDistance() < .6f) continue; // skip the user's own hand
+                    Pose on = hr.getHitPose();
+                    boolean flat = false;
+                    if (hr.getTrackable() instanceof Plane) {
+                      Plane surface = (Plane) hr.getTrackable();
+                      if (!surface.isPoseInPolygon(on)) continue;
+                      flat = surface.getType() == Plane.Type.HORIZONTAL_UPWARD_FACING;
+                    } else if (!(hr.getTrackable() instanceof DepthPoint)) continue;
+                    float[] n = on.getYAxis();
+                    float bx = eyeAt.tx() - on.tx(), bz = eyeAt.tz() - on.tz();
+                    boolean wall = Math.abs(n[1]) < .5f;
+                    float nx = wall ? n[0] : bx, nz = wall ? n[2] : bz;
+                    if (nx * bx + nz * bz < 0) { nx = -nx; nz = -nz; }
+                    float nl = Math.max(.01f, (float) Math.sqrt(nx * nx + nz * nz));
+                    double turn = Math.atan2(nx, nz);
+                    float lift = flat ? .25f * scale + .01f : 0;
+                    dragPose = new Pose(new float[]{on.tx() + nx / nl * .03f, on.ty() + lift, on.tz() + nz / nl * .03f},
+                        new float[]{0, (float) Math.sin(turn / 2), 0, (float) Math.cos(turn / 2)});
+                    break;
+                  }
+                  dragPose = collide(dragPose, eyeAt);
+                  shownAt = dragPose;''')
+
+          rep('shownAt.toMatrix(model, 0);', r'''if (!dragging && scale != lastScale) {
+                  shownAt = collide(shownAt, cam.getPose());
+                  anchor.detach();
+                  anchor = session.createAnchor(shownAt);
+                  lastScale = scale;
+                }
+                shownAt.toMatrix(model, 0);''')
+
+          rep('anchor = session.createAnchor(new Pose(pos, new float[]{0, (float) Math.sin(yaw / 2), 0, (float) Math.cos(yaw / 2)}));',
+              'anchor = session.createAnchor(collide(new Pose(pos, new float[]{0, (float) Math.sin(yaw / 2), 0, (float) Math.cos(yaw / 2)}), cam.getPose()));')
+
+          rep('surface, 2 | 8', 'surface, 1 | 2 | 8')
+          open(path, 'w', encoding='utf-8').write(s)
+          EOF
       - name: Build
         run: gradle assembleDebug --no-daemon
       - name: Publish APK
