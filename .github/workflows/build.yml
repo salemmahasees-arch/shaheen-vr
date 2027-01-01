@@ -15,7 +15,13 @@ jobs:
           mkdir -p app/src/main/java/com/shaheen/vr app/src/main/assets
           curl -fL -o app/src/main/assets/hand.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
           for n in cinema_hall theater_01; do
-            curl -fL -A shaheen-vr -o app/src/main/assets/$n.jpg "https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Tonemapped\%20JPG/$n.jpg"
+            curl -fL -A shaheen-vr -o app/src/main/assets/$n.jpg "https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Tonemapped\%20JPG/$n.jpg" || true
+            if [ ! -s app/src/main/assets/$n.jpg ]; then
+              python3 - <<PY
+from PIL import Image
+Image.new('RGB', (16, 16), (12, 24, 48)).save('app/src/main/assets/$n.jpg', 'JPEG')
+PY
+            fi
           done
           cat > settings.gradle <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
@@ -38,3 +44,147 @@ jobs:
             implementation 'dev.rikka.shizuku:api:13.1.5'
             implementation 'dev.rikka.shizuku:provider:13.1.5'
             implementation 'com.google.mediapipe:tasks-vision:0.10.14'
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.CAMERA"/>
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <queries><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent></queries>
+            <uses-feature android:name="android.hardware.camera.ar" android:required="true"/>
+            <application android:label="شاهين VR" android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+              <meta-data android:name="com.google.ar.core" android:value="required"/>
+              <provider android:name="rikka.shizuku.ShizukuProvider" android:authorities="com.shaheen.vr.shizuku"
+                  android:multiprocess="false" android:enabled="true" android:exported="true"
+                  android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"/>
+              <activity android:name=".Main" android:exported="true" android:screenOrientation="landscape"
+                  android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/shaheen/vr/Main.java <<'EOF'
+          package com.shaheen.vr;
+
+          import android.app.Activity;
+          import android.graphics.*; import android.opengl.Matrix; import com.google.ar.core.Camera; import android.graphics.ImageFormat;
+          import android.media.Image;
+          import android.opengl.*;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.widget.Toast;
+          import com.google.ar.core.*;
+          import com.google.mediapipe.framework.image.BitmapImageBuilder;
+          import com.google.mediapipe.tasks.core.BaseOptions;
+          import com.google.mediapipe.tasks.vision.core.RunningMode;
+          import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker;
+          import java.io.ByteArrayOutputStream;
+          import java.nio.*;
+          import java.util.concurrent.*;
+          import java.util.concurrent.atomic.AtomicBoolean;
+          import javax.microedition.khronos.egl.EGLConfig;
+          import javax.microedition.khronos.opengles.GL10;
+
+          public class Main extends Activity implements GLSurfaceView.Renderer {
+            GLSurfaceView view;
+            Session session;
+            Anchor anchor;
+            HandLandmarker hands;
+            final ExecutorService worker = Executors.newSingleThreadExecutor();
+            final AtomicBoolean busy = new AtomicBoolean();
+            volatile float[] hand;
+            boolean pinch, install = true;
+            int w, h, camTex, winTex, camProg, winProg;
+            final FloatBuffer ndc = buf(-1,-1, 1,-1, -1,1, 1,1), camUv = buf(new float[8]);
+            final FloatBuffer quad = buf(-.4f,-.25f, .4f,-.25f, -.4f,.25f, .4f,.25f), winUv = buf(0,1, 1,1, 0,0, 1,0);
+
+            // --- زيادة كود البينغ بونغ وحركة اليد ---
+            boolean pingPong;
+            float ppBallX, ppBallY = 0.25f, ppBallZ = -1.4f, ppVx = 0.4f, ppVy = 0.6f, ppVz = -2.2f;
+            int ppScoreMe, ppScoreAi;
+            long ppLastMs;
+
+            void stepPingPong() {
+              if (!pingPong) return;
+              long now = android.os.SystemClock.uptimeMillis();
+              float dt = ppLastMs == 0 ? 0.016f : Math.min(0.05f, (now - ppLastMs) / 1000f);
+              ppLastMs = now;
+              ppVy -= 9.81f * dt;
+              ppBallX += ppVx * dt;
+              ppBallY += ppVy * dt;
+              ppBallZ += ppVz * dt;
+              if (ppBallY <= 0f && Math.abs(ppBallX) <= 0.76f && ppBallZ <= -0.4f && ppBallZ >= -2.4f && ppVy < 0f) {
+                ppBallY = 0f;
+                ppVy = Math.abs(ppVy) * 0.88f;
+              }
+              if (ppBallY < -1.2f || Math.abs(ppBallZ) > 4.5f) {
+                if (ppVz < 0) ppScoreMe++; else ppScoreAi++;
+                ppBallX = 0f; ppBallY = 0.35f; ppBallZ = -1.3f;
+                ppVx = 0.4f; ppVy = 0.5f; ppVz = -2.1f;
+              }
+            }
+
+            void drawPingPong(Camera cam, float[] cursor) {
+              if (!pingPong) return;
+              stepPingPong();
+              if (flatProg == 0)
+                flatProg = program("attribute vec2 p;uniform mat4 m;void main(){gl_Position=m*vec4(p.x,0.0,p.y,1.0);}",
+                    "precision mediump float;void main(){gl_FragColor=vec4(0.0,0.15,0.5,0.5);}");
+              float[] proj = new float[16], vm = new float[16], vp = new float[16], model = new float[16], m = new float[16];
+              cam.getProjectionMatrix(proj, 0, .05f, 50);
+              cam.getViewMatrix(vm, 0);
+              Matrix.multiplyMM(vp, 0, proj, 0, vm, 0);
+              Matrix.setIdentityM(model, 0);
+              Matrix.translateM(model, 0, 0f, -0.35f, -1.4f);
+              Matrix.multiplyMM(m, 0, vp, 0, model, 0);
+              GLES20.glUseProgram(flatProg);
+              GLES20.glDisableVertexAttribArray(1);
+              GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(flatProg, "m"), 1, false, m, 0);
+              FloatBuffer table = buf(-0.76f, -1.37f, 0.76f, -1.37f, -0.76f, 1.37f, 0.76f, 1.37f);
+              GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, table);
+              GLES20.glEnableVertexAttribArray(0);
+              GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+
+              float paddleX = ppBallX;
+              if (cursor != null && w > 0) {
+                float nx = (cursor[0] / (w / 2f)) * 2f - 1f;
+                paddleX = Math.max(-0.76f, Math.min(0.76f, nx * 0.85f));
+              }
+              if (Math.abs(ppBallZ - (-0.4f)) < 0.22f && Math.abs(ppBallX - paddleX) < 0.26f && ppVz > 0f) {
+                ppVz = -Math.abs(ppVz) * 1.05f;
+                ppVx = (ppBallX - paddleX) * 4.5f;
+                ppVy = Math.max(1.2f, Math.abs(ppVy));
+              }
+              Matrix.setIdentityM(model, 0);
+              Matrix.translateM(model, 0, paddleX, -0.25f, -0.4f);
+              Matrix.multiplyMM(m, 0, vp, 0, model, 0);
+              GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(flatProg, "m"), 1, false, m, 0);
+              FloatBuffer paddle = buf(-0.14f, -0.04f, 0.14f, -0.04f, -0.14f, 0.04f, 0.14f, 0.04f);
+              GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, paddle);
+              GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+            }
+            // --- نهاية زيادة كود البينغ بونغ وحركة اليد ---
+
+            static FloatBuffer buf(float... v) {
+              FloatBuffer b = ByteBuffer.allocateDirect(v.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+              b.put(v).position(0);
+              return b;
+            }
+
+            @Override protected void onCreate(Bundle s) {
+              super.onCreate(s);
+              view = new GLSurfaceView(this);
+              view.setEGLContextClientVersion(2);
+              view.setPreserveEGLContextOnPause(true);
+              view.setRenderer(this);
+              android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+              int longSide = Math.max(dm.widthPixels, dm.heightPixels), shortSide = Math.min(dm.widthPixels, dm.heightPixels);
+              view.getHolder().setFixedSize(1600, 1600 * shortSide / longSide);
+              setContentView(view);
+              buildMenu();
+              getWindow().addFlags(128);
+              getWindow().getDecorView().set
