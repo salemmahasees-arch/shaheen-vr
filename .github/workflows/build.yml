@@ -315,14 +315,13 @@ jobs:
                 if (p.getTrackingState() == TrackingState.TRACKING && p.getSubsumedBy() == null) {
                   active++;
                   Pose center = p.getCenterPose();
-                  float ex = p.getExtentX() * 0.4f;
-                  float ez = p.getExtentZ() * 0.4f;
-                  float[][] offsets = {
-                      {0, 0, 0}, {-ex, 0, -ez}, {ex, 0, -ez}, {-ex, 0, ez}, {ex, 0, ez}
-                  };
-                  for (float[] o : offsets) {
-                    Pose pt = center.compose(Pose.makeTranslation(o[0], o[1], o[2]));
-                    planeGridPoints.add(new float[]{pt.tx(), pt.ty(), pt.tz()});
+                  float hx = p.getExtentX() * 0.5f;
+                  float hz = p.getExtentZ() * 0.5f;
+                  for (float x = -hx; x <= hx && planeGridPoints.size() < 1500; x += 0.15f) {
+                    for (float z = -hz; z <= hz && planeGridPoints.size() < 1500; z += 0.15f) {
+                      Pose pt = center.compose(Pose.makeTranslation(x, 0, z));
+                      if (p.isPoseInPolygon(pt)) planeGridPoints.add(new float[]{pt.tx(), pt.ty(), pt.tz()});
+                    }
                   }
                 }
               }
@@ -368,7 +367,18 @@ jobs:
                   new float[]{0f, (float) Math.sin(yaw / 2.0), 0f, (float) Math.cos(yaw / 2.0)}));
             }
 
+            private Plane dragPlane;
+
+            public Anchor anchorAt(Session session, Pose pose) {
+              if (dragPlane != null && dragPlane.getTrackingState() == TrackingState.TRACKING
+                  && dragPlane.getSubsumedBy() == null) {
+                return dragPlane.createAnchor(pose);
+              }
+              return session.createAnchor(pose);
+            }
+
             public Pose computeDragPose(Session session, Camera cam, Frame frame, float[] cursor, int eyeW, int h, float currentDepth, boolean snapToPlanes) {
+              dragPlane = null;
               float[] proj = new float[16], vm = new float[16], vp = new float[16], inv = new float[16], far = new float[4];
               cam.getProjectionMatrix(proj, 0, 0.05f, 50f);
               cam.getViewMatrix(vm, 0);
@@ -396,6 +406,14 @@ jobs:
                   Plane plane = (Plane) hr.getTrackable();
                   Pose hitPose = hr.getHitPose();
                   if (!plane.isPoseInPolygon(hitPose)) continue;
+                  dragPlane = plane;
+                  if (plane.getType() == Plane.Type.VERTICAL) {
+                    float[] n = hitPose.getYAxis();
+                    double wall = Math.atan2(n[0], n[2]);
+                    return new Pose(
+                        new float[]{hitPose.tx() + n[0] * 0.03f, hitPose.ty(), hitPose.tz() + n[2] * 0.03f},
+                        new float[]{0f, (float) Math.sin(wall / 2.0), 0f, (float) Math.cos(wall / 2.0)});
+                  }
                   float lift = plane.getType() == Plane.Type.HORIZONTAL_UPWARD_FACING ? 0.28f : 0f;
                   float bx = eye.tx() - hitPose.tx();
                   float bz = eye.tz() - hitPose.tz();
@@ -635,6 +653,11 @@ jobs:
                   drawTile(c, keys[i], x, y, x + 114, y + 44, 26, 0xff1d4666);
                 }
               }
+            drawResizeHandle(c);
+          }
+
+          private void drawResizeHandle(Canvas c) {
+              drawTile(c, "⤡", 468, 284, 510, 318, 24, 0xff00897b);
             }
 
             private String toolTitle() {
@@ -763,6 +786,8 @@ jobs:
             private VirtualDisplay webDisplay;
             private final float[] webTransform = new float[16];
             private boolean webTouching = false;
+            private boolean resizing = false;
+            private float resizeStartDist = 1f, resizeStartScale = 1f;
             private long webTouchDownMs = 0;
 
             private static FloatBuffer buf(float... v) {
@@ -947,11 +972,10 @@ jobs:
                 boolean tracking = cam.getTrackingState() == TrackingState.TRACKING;
 
                 if (tracking && winMgr.dockAnchor == null) {
-                  winMgr.dockAnchor = vrEngine.loadSavedAnchor(this, session, "dock");
-                  if (winMgr.dockAnchor == null) winMgr.dockAnchor = vrEngine.createFrontAnchor(session, cam, 1.15f, -0.34f);
+                  winMgr.dockAnchor = vrEngine.createFrontAnchor(session, cam, 1.15f, -0.34f);
                 }
                 if (tracking && winMgr.winAnchor == null) {
-                  winMgr.winAnchor = vrEngine.loadSavedAnchor(this, session, "win");
+
                   winMgr.winScale = vrEngine.loadSavedScale(this, "win");
                   winMgr.winDepth = vrEngine.loadSavedDepth(this, "win");
                   if (winMgr.winAnchor == null) winMgr.winAnchor = vrEngine.createFrontAnchor(session, cam, winMgr.winDepth, 0.08f);
@@ -966,7 +990,7 @@ jobs:
                 if (gs.justReleased) {
                   if (winMgr.draggingWindow && tracking && winMgr.dragPose != null) {
                     if (winMgr.winAnchor != null) winMgr.winAnchor.detach();
-                    winMgr.winAnchor = session.createAnchor(winMgr.dragPose);
+                    winMgr.winAnchor = vrEngine.anchorAt(session, winMgr.dragPose);
                     vrEngine.saveWindowPose(this, "win", winMgr.dragPose, winMgr.winScale, winMgr.winDepth);
                   }
                   if (winMgr.draggingDock && tracking && winMgr.dragPose != null) {
@@ -976,6 +1000,10 @@ jobs:
                   }
                   winMgr.draggingWindow = false;
                   winMgr.draggingDock = false;
+                  if (resizing && winMgr.winAnchor != null) {
+                    vrEngine.saveWindowPose(this, "win", winMgr.winAnchor.getPose(), winMgr.winScale, winMgr.winDepth);
+                  }
+                  resizing = false;
                 }
 
                 // Compute Dock MVP
@@ -1012,6 +1040,15 @@ jobs:
                   winVisible = true;
                 }
 
+                // Resize by dragging the corner handle
+                if (resizing && gs.pinching && gs.cursor != null && winVisible) {
+                  float[] c = centerOnScreen(winMvp, eyeW);
+                  if (c != null) {
+                    float dist = (float) Math.hypot(gs.cursor[0] - c[0], gs.cursor[1] - c[1]);
+                    winMgr.winScale = Math.max(0.5f, Math.min(2.6f, resizeStartScale * dist / resizeStartDist));
+                  }
+                }
+
                 // Dispatch WebView touch
                 if (webTouching) {
                   float[] hit = (winVisible && gs.cursor != null) ? mapToUi(winMvp, gs.cursor, eyeW) : null;
@@ -1029,7 +1066,12 @@ jobs:
                   float[] dockHit = dockVisible ? mapToUi(dockMvp, gs.cursor, eyeW) : null;
 
                   if (winHit != null && inBounds(winHit)) {
-                    if (winMgr.activeTool == WindowManagerVr.ToolMode.WEB && winHit[1] > 62) {
+                    float[] c = centerOnScreen(winMvp, eyeW);
+                    if (winHit[0] >= 468 && winHit[1] >= 284 && c != null) {
+                      resizing = true;
+                      resizeStartScale = winMgr.winScale;
+                      resizeStartDist = Math.max(20f, (float) Math.hypot(gs.cursor[0] - c[0], gs.cursor[1] - c[1]));
+                    } else if (winMgr.activeTool == WindowManagerVr.ToolMode.WEB && winHit[1] > 62) {
                       webTouching = true;
                       dispatchWebTouch(MotionEvent.ACTION_DOWN, winHit[0], winHit[1]);
                     } else if (!handleWindowTap(winHit[0], winHit[1]) && winMgr.winAnchor != null && vrEngine.getScanPhase() != VrCoreEngine.ScanPhase.LOCKED) {
@@ -1091,6 +1133,7 @@ jobs:
                   }
 
                   if (ptsBuf != null) {
+                    GLES20.glDisableVertexAttribArray(1);
                     GLES20.glUseProgram(ptProg);
                     GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(ptProg, "m"), 1, false, vp, 0);
                     GLES20.glVertexAttribPointer(0, 3, GLES20.GL_FLOAT, false, 0, ptsBuf);
@@ -1174,7 +1217,7 @@ jobs:
                 }
                 if (x >= 402 && session != null && winMgr.winAnchor != null) {
                   vrEngine.saveWindowPose(this, "win", winMgr.winAnchor.getPose(), winMgr.winScale, winMgr.winDepth);
-                  runOnUiThread(() -> Toast.makeText(this, "تم حفظ مكان النافذة في الغرفة", Toast.LENGTH_SHORT).show());
+                  runOnUiThread(() -> Toast.makeText(this, "تم حفظ حجم النافذة", Toast.LENGTH_SHORT).show());
                   return true;
                 }
                 if (winMgr.activeTool == WindowManagerVr.ToolMode.WEB && x < 204) {
@@ -1220,6 +1263,11 @@ jobs:
                 else winMgr.watchStart = now;
               }
               return true;
+            }
+
+            private float[] centerOnScreen(float[] mvp, int eyeW) {
+              if (mvp[15] <= 0) return null;
+              return new float[]{(mvp[12] / mvp[15] + 1f) * 0.5f * eyeW, (1f - mvp[13] / mvp[15]) * 0.5f * h};
             }
 
             private float[] mapToUi(float[] mvp, float[] cursor, int eyeW) {
