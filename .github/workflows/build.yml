@@ -1,95 +1,54 @@
-name: Build Shaheen VR OS
-
-on:
-  push:
-  workflow_dispatch:
-
+name: Build Shaheen VR
+on: [push, workflow_dispatch]
 permissions:
   contents: write
-
 jobs:
   apk:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
+        with: { distribution: temurin, java-version: '17' }
       - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
-
-      - name: Write Shaheen VR OS project
+        with: { gradle-version: '8.7' }
+      - name: Write project
         run: |
-          PKG_DIR="app/src/main/java/com/shaheen/vr"
-          mkdir -p "$PKG_DIR" app/src/main/assets
-
-          curl -fL -o app/src/main/assets/hand.task \
-            https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
-
+          mkdir -p app/src/main/java/com/shaheen/vr app/src/main/assets
+          curl -fL -o app/src/main/assets/hand.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
           cat > settings.gradle <<'EOF'
-          pluginManagement {
-            repositories { google(); mavenCentral(); gradlePluginPortal() }
-          }
-          dependencyResolutionManagement {
-            repositories { google(); mavenCentral() }
-          }
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
           include ':app'
           EOF
-
-          cat > gradle.properties <<'EOF'
-          android.useAndroidX=true
-          org.gradle.jvmargs=-Xmx2560m
-          EOF
-
+          echo "android.useAndroidX=true" > gradle.properties
           cat > app/build.gradle <<'EOF'
-          plugins {
-            id 'com.android.application' version '8.5.2'
-          }
+          plugins { id 'com.android.application' version '8.5.2' }
           android {
             namespace 'com.shaheen.vr'
             compileSdk 34
-            defaultConfig {
-              applicationId 'com.shaheen.vr'
-              minSdk 24
-              targetSdk 34
-              versionCode 3
-              versionName '1.0-os'
-              ndk { abiFilters 'arm64-v8a' }
-            }
+            defaultConfig { applicationId 'com.shaheen.vr'; minSdk 24; targetSdk 34; versionCode 1; versionName '0.1'
+              ndk { abiFilters 'arm64-v8a' } }
             androidResources { noCompress 'task' }
-            compileOptions {
-              sourceCompatibility JavaVersion.VERSION_17
-              targetCompatibility JavaVersion.VERSION_17
-            }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
           }
           dependencies {
             implementation 'com.google.ar:core:1.45.0'
+            implementation 'dev.rikka.shizuku:api:13.1.5'
+            implementation 'dev.rikka.shizuku:provider:13.1.5'
             implementation 'com.google.mediapipe:tasks-vision:0.10.14'
           }
           EOF
-
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <uses-permission android:name="android.permission.CAMERA"/>
             <uses-permission android:name="android.permission.INTERNET"/>
-            <queries>
-              <intent>
-                <action android:name="android.intent.action.MAIN"/>
-                <category android:name="android.intent.category.LAUNCHER"/>
-              </intent>
-            </queries>
+            <queries><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent></queries>
             <uses-feature android:name="android.hardware.camera.ar" android:required="true"/>
-            <application
-                android:label="Shaheen VR OS"
-                android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
-                android:hardwareAccelerated="true">
+            <application android:label="شاهين VR" android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
               <meta-data android:name="com.google.ar.core" android:value="required"/>
-              <activity
-                  android:name=".Main"
-                  android:exported="true"
-                  android:screenOrientation="landscape"
+              <provider android:name="rikka.shizuku.ShizukuProvider" android:authorities="com.shaheen.vr.shizuku"
+                  android:multiprocess="false" android:enabled="true" android:exported="true"
+                  android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"/>
+              <activity android:name=".Main" android:exported="true" android:screenOrientation="landscape"
                   android:configChanges="orientation|screenSize|keyboardHidden">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN"/>
@@ -99,590 +58,391 @@ jobs:
             </application>
           </manifest>
           EOF
-
-          cat > "$PKG_DIR/HandGestureTracker.java" <<'EOF'
+          cat > app/src/main/java/com/shaheen/vr/Main.java <<'EOF'
           package com.shaheen.vr;
 
-          import android.content.Context;
-          import android.graphics.Bitmap;
+          import android.app.Activity;
+          import android.graphics.*; import android.opengl.Matrix; import com.google.ar.core.Camera; import android.graphics.ImageFormat;
           import android.media.Image;
-          import android.os.SystemClock;
-          import android.util.Log;
-
+          import android.opengl.*;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.widget.Toast;
+          import com.google.ar.core.*;
           import com.google.mediapipe.framework.image.BitmapImageBuilder;
           import com.google.mediapipe.tasks.core.BaseOptions;
-          import com.google.mediapipe.tasks.core.Delegate;
           import com.google.mediapipe.tasks.vision.core.RunningMode;
           import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker;
-
-          import java.nio.ByteBuffer;
-          import java.util.concurrent.ExecutorService;
-          import java.util.concurrent.Executors;
+          import java.io.ByteArrayOutputStream;
+          import java.nio.*;
+          import java.util.concurrent.*;
           import java.util.concurrent.atomic.AtomicBoolean;
+          import javax.microedition.khronos.egl.EGLConfig;
+          import javax.microedition.khronos.opengles.GL10;
 
-          public class HandGestureTracker {
-            private final ExecutorService executor = Executors.newSingleThreadExecutor();
-            private final AtomicBoolean busy = new AtomicBoolean(false);
-            private volatile HandLandmarker landmarker;
-            private volatile float[] landmarksPx;
-            private long lastRunMs = 0;
-            private float[] smoothCursor;
-            private boolean pinching = false;
+          public class Main extends Activity implements GLSurfaceView.Renderer {
+            GLSurfaceView view;
+            Session session;
+            Anchor anchor;
+            HandLandmarker hands;
+            final ExecutorService worker = Executors.newSingleThreadExecutor();
+            final AtomicBoolean busy = new AtomicBoolean();
+            volatile float[] hand;
+            boolean pinch, install = true;
+            int w, h, camTex, winTex, camProg, winProg;
+            final FloatBuffer ndc = buf(-1,-1, 1,-1, -1,1, 1,1), camUv = buf(new float[8]);
+            final FloatBuffer quad = buf(-.4f,-.25f, .4f,-.25f, -.4f,.25f, .4f,.25f), winUv = buf(0,1, 1,1, 0,0, 1,0);
 
-            public static class GestureState {
-              public final float[] cursor;
-              public final boolean pinching;
-              public final boolean justPinched;
-              public final boolean justReleased;
-
-              public GestureState(float[] cursor, boolean pinching, boolean justPinched, boolean justReleased) {
-                this.cursor = cursor;
-                this.pinching = pinching;
-                this.justPinched = justPinched;
-                this.justReleased = justReleased;
-              }
+            static FloatBuffer buf(float... v) {
+              FloatBuffer b = ByteBuffer.allocateDirect(v.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+              b.put(v).position(0);
+              return b;
             }
 
-            public void init(Context ctx) {
-              executor.execute(() -> {
-                try {
-                  landmarker = build(ctx, Delegate.GPU);
-                } catch (Throwable gpuErr) {
-                  try {
-                    landmarker = build(ctx, Delegate.CPU);
-                  } catch (Throwable cpuErr) {
-                    Log.e("ShaheenHand", "HandLandmarker failed", cpuErr);
-                  }
-                }
+            @Override protected void onCreate(Bundle s) {
+              super.onCreate(s);
+              view = new GLSurfaceView(this);
+              view.setEGLContextClientVersion(2);
+              view.setPreserveEGLContextOnPause(true);
+              view.setRenderer(this);
+              android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+              int longSide = Math.max(dm.widthPixels, dm.heightPixels), shortSide = Math.min(dm.widthPixels, dm.heightPixels);
+              view.getHolder().setFixedSize(1600, 1600 * shortSide / longSide);
+              setContentView(view);
+              buildMenu();
+              getWindow().addFlags(128);
+              getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
+                  | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+              worker.execute(() -> {
+                try { hands = load(com.google.mediapipe.tasks.core.Delegate.GPU); }
+                catch (Exception e) { hands = load(com.google.mediapipe.tasks.core.Delegate.CPU); }
               });
             }
 
-            private HandLandmarker build(Context ctx, Delegate delegate) {
-              return HandLandmarker.createFromOptions(ctx,
-                  HandLandmarker.HandLandmarkerOptions.builder()
-                      .setBaseOptions(BaseOptions.builder()
-                          .setModelAssetPath("hand.task")
-                          .setDelegate(delegate)
-                          .build())
-                      .setRunningMode(RunningMode.VIDEO)
-                      .setNumHands(1)
-                      .build());
+            HandLandmarker load(com.google.mediapipe.tasks.core.Delegate d) {
+              return HandLandmarker.createFromOptions(this, HandLandmarker.HandLandmarkerOptions.builder()
+                  .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand.task").setDelegate(d).build())
+                  .setRunningMode(RunningMode.VIDEO).setNumHands(1).build());
             }
 
-            public void submitFrame(com.google.ar.core.Frame frame) {
-              long now = SystemClock.uptimeMillis();
-              if (landmarker == null || now - lastRunMs < 42 || !busy.compareAndSet(false, true)) return;
-              lastRunMs = now;
-
-              try (Image img = frame.acquireCameraImage()) {
-                Image.Plane[] planes = img.getPlanes();
-                byte[] y = copyPlane(planes[0]);
-                byte[] u = copyPlane(planes[1]);
-                byte[] v = copyPlane(planes[2]);
-                int yRow = planes[0].getRowStride();
-                int cRow = planes[1].getRowStride();
-                int cStep = planes[1].getPixelStride();
-                int iw = img.getWidth();
-                int ih = img.getHeight();
-
-                executor.execute(() -> {
-                  try {
-                    Bitmap bmp = yuvHalfBitmap(y, u, v, iw, ih, yRow, cRow, cStep);
-                    var res = landmarker.detectForVideo(new BitmapImageBuilder(bmp).build(), now).landmarks();
-                    if (res.isEmpty()) {
-                      landmarksPx = null;
-                    } else {
-                      int[] ids = {4, 8, 0, 9};
-                      float[] pts = new float[8];
-                      for (int i = 0; i < 4; i++) {
-                        pts[i * 2] = res.get(0).get(ids[i]).x() * iw;
-                        pts[i * 2 + 1] = res.get(0).get(ids[i]).y() * ih;
-                      }
-                      landmarksPx = pts;
-                    }
-                  } catch (Throwable t) {
-                    landmarksPx = null;
-                  } finally {
-                    busy.set(false);
-                  }
-                });
-              } catch (Exception e) {
-                busy.set(false);
+            @Override protected void onResume() {
+              super.onResume();
+              if (checkSelfPermission(android.Manifest.permission.CAMERA) != 0) {
+                requestPermissions(new String[]{android.Manifest.permission.CAMERA}, 1);
+                return;
               }
-            }
-
-            public GestureState compute(com.google.ar.core.Frame frame, int eyeWidth, int height, java.util.function.Function<float[], float[]> projectToView) {
-              float[] raw = landmarksPx;
-              float[] cursor = null;
-              boolean nowPinch = false;
-
-              if (raw != null) {
-                float[] viewPts = projectToView.apply(raw);
-                if (viewPts != null && viewPts.length == 8) {
-                  double palm = Math.max(1.0, Math.hypot(viewPts[4] - viewPts[6], viewPts[5] - viewPts[7]));
-                  double ratio = Math.hypot(viewPts[0] - viewPts[2], viewPts[1] - viewPts[3]) / palm;
-                  nowPinch = ratio < (pinching ? 0.45 : 0.31);
-                  float tx = Math.max(0f, Math.min(eyeWidth, (viewPts[0] + viewPts[2]) * 0.5f));
-                  float ty = Math.max(0f, Math.min(height, (viewPts[1] + viewPts[3]) * 0.5f));
-                  if (smoothCursor == null) smoothCursor = new float[]{tx, ty};
-                  smoothCursor[0] += (tx - smoothCursor[0]) * 0.48f;
-                  smoothCursor[1] += (ty - smoothCursor[1]) * 0.48f;
-                  cursor = smoothCursor.clone();
-                }
-              } else {
-                smoothCursor = null;
-              }
-
-              boolean justPinched = nowPinch && !pinching;
-              boolean justReleased = !nowPinch && pinching;
-              pinching = nowPinch;
-              return new GestureState(cursor, nowPinch, justPinched, justReleased);
-            }
-
-            private static byte[] copyPlane(Image.Plane p) {
-              ByteBuffer b = p.getBuffer();
-              byte[] out = new byte[b.remaining()];
-              b.get(out);
-              return out;
-            }
-
-            private static Bitmap yuvHalfBitmap(byte[] y, byte[] u, byte[] v, int iw, int ih, int yRow, int cRow, int cStep) {
-              int ow = iw / 2, oh = ih / 2;
-              int[] px = new int[ow * oh];
-              for (int j = 0; j < oh; j++) {
-                for (int i = 0; i < ow; i++) {
-                  int c = y[j * 2 * yRow + i * 2] & 255;
-                  int k = j * cRow + i * cStep;
-                  int d = (u[k] & 255) - 128;
-                  int e = (v[k] & 255) - 128;
-                  int r = c + ((359 * e) >> 8);
-                  int g = c - ((88 * d + 183 * e) >> 8);
-                  int bl = c + ((454 * d) >> 8);
-                  px[j * ow + i] = 0xff000000
-                      | (Math.max(0, Math.min(255, r)) << 16)
-                      | (Math.max(0, Math.min(255, g)) << 8)
-                      | Math.max(0, Math.min(255, bl));
-                }
-              }
-              return Bitmap.createBitmap(px, ow, oh, Bitmap.Config.ARGB_8888);
-            }
-
-            public void shutdown() {
-              executor.shutdownNow();
-            }
-          }
-          EOF
-
-          cat > "$PKG_DIR/VrCoreEngine.java" <<'EOF'
-          package com.shaheen.vr;
-
-          import android.content.Context;
-          import android.content.SharedPreferences;
-          import android.opengl.Matrix;
-
-          import com.google.ar.core.Anchor;
-          import com.google.ar.core.Camera;
-          import com.google.ar.core.Frame;
-          import com.google.ar.core.HitResult;
-          import com.google.ar.core.Plane;
-          import com.google.ar.core.Pose;
-          import com.google.ar.core.Session;
-          import com.google.ar.core.TrackingState;
-
-          import java.util.ArrayList;
-          import java.util.Collection;
-          import java.util.List;
-
-          public class VrCoreEngine {
-            public enum ScanPhase { SCANNING, READY, LOCKED }
-
-            private ScanPhase scanPhase = ScanPhase.SCANNING;
-            private long scanStartMs = 0;
-            private int detectedPlanesCount = 0;
-            private final List<float[]> planeGridPoints = new ArrayList<>();
-
-            public void beginScanIfNeeded() {
-              if (scanStartMs == 0) scanStartMs = android.os.SystemClock.uptimeMillis();
-            }
-
-            public void updateRoomScan(Session session, Frame frame) {
-              beginScanIfNeeded();
-              Collection<Plane> planes = session.getAllTrackables(Plane.class);
-              int active = 0;
-              planeGridPoints.clear();
-
-              for (Plane p : planes) {
-                if (p.getTrackingState() == TrackingState.TRACKING && p.getSubsumedBy() == null) {
-                  active++;
-                  Pose center = p.getCenterPose();
-                  float hx = p.getExtentX() * 0.5f;
-                  float hz = p.getExtentZ() * 0.5f;
-                  for (float x = -hx; x <= hx && planeGridPoints.size() < 1500; x += 0.15f) {
-                    for (float z = -hz; z <= hz && planeGridPoints.size() < 1500; z += 0.15f) {
-                      Pose pt = center.compose(Pose.makeTranslation(x, 0, z));
-                      if (p.isPoseInPolygon(pt)) planeGridPoints.add(new float[]{pt.tx(), pt.ty(), pt.tz()});
-                    }
-                  }
-                }
-              }
-              detectedPlanesCount = active;
-
-              long elapsed = android.os.SystemClock.uptimeMillis() - scanStartMs;
-              if (scanPhase == ScanPhase.SCANNING && (active >= 2 || elapsed > 3500)) {
-                scanPhase = ScanPhase.READY;
-              }
-            }
-
-            public void toggleLock() {
-              scanPhase = (scanPhase == ScanPhase.LOCKED) ? ScanPhase.READY : ScanPhase.LOCKED;
-            }
-
-            public void rescanRoom() {
-              scanPhase = ScanPhase.SCANNING;
-              scanStartMs = android.os.SystemClock.uptimeMillis();
-            }
-
-            public ScanPhase getScanPhase() { return scanPhase; }
-            public int getDetectedPlanesCount() { return detectedPlanesCount; }
-            public List<float[]> getPlaneGridPoints() { return planeGridPoints; }
-
-            public int getScanProgressPercent() {
-              if (scanPhase != ScanPhase.SCANNING) return 100;
-              long elapsed = android.os.SystemClock.uptimeMillis() - scanStartMs;
-              int timePct = (int) Math.min(85, elapsed * 85L / 3500L);
-              int planePct = Math.min(30, detectedPlanesCount * 15);
-              return Math.min(99, Math.max(timePct, planePct));
-            }
-
-            public Anchor createFrontAnchor(Session session, Camera cam, float depthMeters, float yOffset) {
-              Pose pose = cam.getDisplayOrientedPose();
-              float[] z = pose.getZAxis();
-              double yaw = Math.atan2(z[0], z[2]);
-              float[] pos = {
-                  pose.tx() - z[0] * depthMeters,
-                  pose.ty() - z[1] * depthMeters + yOffset,
-                  pose.tz() - z[2] * depthMeters
-              };
-              return session.createAnchor(new Pose(pos,
-                  new float[]{0f, (float) Math.sin(yaw / 2.0), 0f, (float) Math.cos(yaw / 2.0)}));
-            }
-
-            private Plane dragPlane;
-
-            public Anchor anchorAt(Session session, Pose pose) {
-              if (dragPlane != null && dragPlane.getTrackingState() == TrackingState.TRACKING
-                  && dragPlane.getSubsumedBy() == null) {
-                return dragPlane.createAnchor(pose);
-              }
-              return session.createAnchor(pose);
-            }
-
-            public Pose computeDragPose(Session session, Camera cam, Frame frame, float[] cursor, int eyeW, int h, float currentDepth, boolean snapToPlanes) {
-              dragPlane = null;
-              float[] proj = new float[16], vm = new float[16], vp = new float[16], inv = new float[16], far = new float[4];
-              cam.getProjectionMatrix(proj, 0, 0.05f, 50f);
-              cam.getViewMatrix(vm, 0);
-              Matrix.multiplyMM(vp, 0, proj, 0, vm, 0);
-              Matrix.invertM(inv, 0, vp, 0);
-
-              float ndcX = (cursor[0] / Math.max(1f, eyeW)) * 2f - 1f;
-              float ndcY = 1f - (cursor[1] / Math.max(1f, h)) * 2f;
-              Matrix.multiplyMV(far, 0, inv, 0, new float[]{ndcX, ndcY, 1f, 1f}, 0);
-
-              Pose eye = cam.getPose();
-              float dx = far[0] / far[3] - eye.tx();
-              float dy = far[1] / far[3] - eye.ty();
-              float dz = far[2] / far[3] - eye.tz();
-              float len = Math.max(0.001f, (float) Math.sqrt(dx * dx + dy * dy + dz * dz));
-              double face = Math.atan2(-dx, -dz);
-
-              Pose result = new Pose(
-                  new float[]{eye.tx() + dx / len * currentDepth, eye.ty() + dy / len * currentDepth, eye.tz() + dz / len * currentDepth},
-                  new float[]{0f, (float) Math.sin(face / 2.0), 0f, (float) Math.cos(face / 2.0)});
-
-              if (snapToPlanes && scanPhase != ScanPhase.LOCKED) {
-                for (HitResult hr : frame.hitTest(cursor[0], cursor[1])) {
-                  if (!(hr.getTrackable() instanceof Plane)) continue;
-                  Plane plane = (Plane) hr.getTrackable();
-                  Pose hitPose = hr.getHitPose();
-                  if (!plane.isPoseInPolygon(hitPose)) continue;
-                  dragPlane = plane;
-                  if (plane.getType() == Plane.Type.VERTICAL) {
-                    float[] n = hitPose.getYAxis();
-                    double wall = Math.atan2(n[0], n[2]);
-                    return new Pose(
-                        new float[]{hitPose.tx() + n[0] * 0.03f, hitPose.ty(), hitPose.tz() + n[2] * 0.03f},
-                        new float[]{0f, (float) Math.sin(wall / 2.0), 0f, (float) Math.cos(wall / 2.0)});
-                  }
-                  float lift = plane.getType() == Plane.Type.HORIZONTAL_UPWARD_FACING ? 0.28f : 0f;
-                  float bx = eye.tx() - hitPose.tx();
-                  float bz = eye.tz() - hitPose.tz();
-                  float bl = Math.max(0.01f, (float) Math.sqrt(bx * bx + bz * bz));
-                  double turn = Math.atan2(bx, bz);
-                  return new Pose(
-                      new float[]{hitPose.tx() + bx / bl * 0.08f, hitPose.ty() + lift, hitPose.tz() + bz / bl * 0.08f},
-                      new float[]{0f, (float) Math.sin(turn / 2.0), 0f, (float) Math.cos(turn / 2.0)});
-                }
-              }
-              return result;
-            }
-
-            public void saveWindowPose(Context ctx, String key, Pose p, float scale, float depth) {
-              SharedPreferences sp = ctx.getSharedPreferences("shaheen_room_os", Context.MODE_PRIVATE);
-              float[] q = p.getRotationQuaternion();
-              sp.edit()
-                  .putFloat(key + "_t0", p.tx()).putFloat(key + "_t1", p.ty()).putFloat(key + "_t2", p.tz())
-                  .putFloat(key + "_q0", q[0]).putFloat(key + "_q1", q[1]).putFloat(key + "_q2", q[2]).putFloat(key + "_q3", q[3])
-                  .putFloat(key + "_s", scale).putFloat(key + "_d", depth)
-                  .apply();
-            }
-
-            public Anchor loadSavedAnchor(Context ctx, Session session, String key) {
-              SharedPreferences sp = ctx.getSharedPreferences("shaheen_room_os", Context.MODE_PRIVATE);
-              if (!sp.contains(key + "_t0")) return null;
-              Pose p = new Pose(
-                  new float[]{sp.getFloat(key + "_t0", 0), sp.getFloat(key + "_t1", 0), sp.getFloat(key + "_t2", -1.2f)},
-                  new float[]{sp.getFloat(key + "_q0", 0), sp.getFloat(key + "_q1", 0), sp.getFloat(key + "_q2", 0), sp.getFloat(key + "_q3", 1)});
               try {
-                return session.createAnchor(p);
-              } catch (Exception ignored) {
-                return null;
-              }
-            }
-
-            public float loadSavedScale(Context ctx, String key) {
-              return ctx.getSharedPreferences("shaheen_room_os", Context.MODE_PRIVATE).getFloat(key + "_s", 1.0f);
-            }
-
-            public float loadSavedDepth(Context ctx, String key) {
-              return ctx.getSharedPreferences("shaheen_room_os", Context.MODE_PRIVATE).getFloat(key + "_d", 1.25f);
-            }
-          }
-          EOF
-
-          cat > "$PKG_DIR/WindowManagerVr.java" <<'EOF'
-          package com.shaheen.vr;
-
-          import android.content.Context;
-          import android.content.Intent;
-          import android.content.pm.ResolveInfo;
-          import android.graphics.Bitmap;
-          import android.graphics.Canvas;
-          import android.graphics.Color;
-          import android.graphics.LinearGradient;
-          import android.graphics.Paint;
-          import android.graphics.PorterDuff;
-          import android.graphics.Shader;
-          import android.graphics.drawable.Drawable;
-          import android.os.BatteryManager;
-          import android.os.SystemClock;
-
-          import com.google.ar.core.Anchor;
-
-          import java.text.SimpleDateFormat;
-          import java.util.Date;
-          import java.util.List;
-          import java.util.Locale;
-
-          public class WindowManagerVr {
-            public enum ShapeStyle { FLAT, CURVED, THEATER }
-            public enum ToolMode { NONE, CLOCK, CALC, STOPWATCH, ENV, APPS, WEB }
-
-            public Anchor winAnchor;
-            public Anchor dockAnchor;
-
-            public ToolMode activeTool = ToolMode.NONE;
-            public ShapeStyle shapeStyle = ShapeStyle.CURVED;
-            public int envMode = 0; // 0: Room Passthrough, 1: Night Stars, 2: Sunset, 3: Aurora
-            public float winScale = 1.0f;
-            public float winDepth = 1.35f;
-            public boolean snapToPlanes = true;
-
-            public boolean draggingWindow = false;
-            public boolean draggingDock = false;
-            public com.google.ar.core.Pose dragPose;
-
-            public int appPage = 0;
-            public List<ResolveInfo> apps;
-
-            public String entry = "0", op = "";
-            public double acc = 0;
-            public long watchStart = 0, watchTotal = 0;
-
-            private String lastWindowSig = "";
-            private String lastDockSig = "";
-
-            public void loadApps(Context ctx) {
-              if (apps != null) return;
-              Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-              apps = ctx.getPackageManager().queryIntentActivities(q, 0);
-              apps.sort((a, b) -> a.loadLabel(ctx.getPackageManager()).toString()
-                  .compareToIgnoreCase(b.loadLabel(ctx.getPackageManager()).toString()));
-            }
-
-            public String stopwatchText() {
-              long ms = watchTotal + (watchStart > 0 ? SystemClock.uptimeMillis() - watchStart : 0);
-              return String.format(Locale.US, "%02d:%02d", ms / 60000, (ms / 1000) % 60);
-            }
-
-            public void paintDock(Context ctx, Bitmap bmp, VrCoreEngine engine) {
-              String clock = new SimpleDateFormat("HH:mm", Locale.US).format(new Date());
-              String sig = clock + "|" + activeTool + "|" + engine.getScanPhase() + "|" + engine.getDetectedPlanesCount() + "|" + engine.getScanProgressPercent() + "|" + shapeStyle;
-              if (sig.equals(lastDockSig)) return;
-              lastDockSig = sig;
-
-              Canvas c = new Canvas(bmp);
-              c.drawColor(0, PorterDuff.Mode.CLEAR);
-
-              Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-              // Glassmorphic floating dock bar
-              p.setShader(new LinearGradient(0, 88, 0, 232, 0xe616202c, 0xd90c141d, Shader.TileMode.CLAMP));
-              c.drawRoundRect(8, 92, 504, 228, 38, 38, p);
-              p.setShader(null);
-              p.setStyle(Paint.Style.STROKE);
-              p.setStrokeWidth(2.5f);
-              p.setColor(0x7064ffda);
-              c.drawRoundRect(8, 92, 504, 228, 38, 38, p);
-              p.setStyle(Paint.Style.FILL);
-
-              // Scan status pill
-              p.setTextAlign(Paint.Align.LEFT);
-              p.setTextSize(15);
-              String status = engine.getScanPhase() == VrCoreEngine.ScanPhase.SCANNING
-                  ? "مسح الغرفة " + engine.getScanProgressPercent() + "%"
-                  : (engine.getScanPhase() == VrCoreEngine.ScanPhase.LOCKED ? "مقفلة 🔒" : "أسطح: " + engine.getDetectedPlanesCount());
-              p.setColor(engine.getScanPhase() == VrCoreEngine.ScanPhase.LOCKED ? 0xffffb74d : 0xff64ffda);
-              c.drawText(status, 24, 124, p);
-
-              int bat = ((BatteryManager) ctx.getSystemService(Context.BATTERY_SERVICE))
-                  .getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
-              p.setColor(Color.WHITE);
-              p.setTextSize(22);
-              c.drawText(clock + "  " + bat + "%", 24, 168, p);
-
-              // 5 Dock Slots: YouTube, Browser, Apps, Environments, Style/Lock
-              String[] icons = {"▶", "◎", "▦", "◐", "❖"};
-              String[] labels = {"يوتيوب", "متصفح", "تطبيقات", "خلفيات", "شكل/قفل"};
-              int[] colors = {0xffe53935, 0xff1e88e5, 0xfff57c00, 0xff8e24aa, 0xff00897b};
-
-              for (int i = 0; i < 5; i++) {
-                float x = 156 + i * 68;
-                p.setColor(colors[i]);
-                c.drawRoundRect(x, 114, x + 58, 172, 16, 16, p);
-                p.setColor(Color.WHITE);
-                p.setTextAlign(Paint.Align.CENTER);
-                p.setTextSize(26);
-                c.drawText(icons[i], x + 29, 152, p);
-                p.setTextSize(13);
-                c.drawText(labels[i], x + 29, 194, p);
-              }
-
-              // Depth & Scale controls + Grab Bar
-              drawTile(c, "−", 24, 242, 78, 294, 28, 0xff263238);
-              drawTile(c, "+", 86, 242, 140, 294, 28, 0xff263238);
-              drawTile(c, "قرب", 156, 242, 214, 294, 17, 0xff1b4f72);
-              drawTile(c, "بعد", 222, 242, 280, 294, 17, 0xff1b4f72);
-
-              p.setColor(0xf0ffffff);
-              c.drawRoundRect(298, 258, 492, 278, 10, 10, p);
-            }
-
-            public void paintWindow(Context ctx, Bitmap bmp, VrCoreEngine engine) {
-              String clock = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
-              String sig = activeTool + "|" + entry + "|" + envMode + "|" + shapeStyle + "|" + appPage
-                  + "|" + (activeTool == ToolMode.CLOCK ? clock : "")
-                  + "|" + (activeTool == ToolMode.STOPWATCH ? stopwatchText() : "")
-                  + "|" + Math.round(winScale * 10) + "|" + Math.round(winDepth * 10);
-              if (sig.equals(lastWindowSig)) return;
-              lastWindowSig = sig;
-
-              Canvas c = new Canvas(bmp);
-              c.drawColor(0, PorterDuff.Mode.CLEAR);
-
-              Paint card = new Paint(Paint.ANTI_ALIAS_FLAG);
-              card.setColor(0xee0d1b2a);
-              c.drawRoundRect(0, 0, 512, 320, 26, 26, card);
-
-              Paint title = new Paint(Paint.ANTI_ALIAS_FLAG);
-              title.setColor(0xfff2b544);
-              title.setTextSize(26);
-              title.setTextAlign(Paint.Align.CENTER);
-              c.drawText("Shaheen VR OS — " + toolTitle(), 256, 40, title);
-
-              drawTile(c, "إغلاق", 12, 10, 108, 56, 20, 0xffb71c1c);
-              drawTile(c, "شكل", 312, 10, 398, 56, 18, 0xff37474f);
-              drawTile(c, "حفظ", 406, 10, 498, 56, 18, 0xff00695c);
-              if (activeTool == ToolMode.WEB) drawTile(c, "رجوع", 116, 10, 198, 56, 18, 0xff263238);
-
-              if (activeTool == ToolMode.APPS) {
-                loadApps(ctx);
-                Paint tp = new Paint(Paint.ANTI_ALIAS_FLAG);
-                tp.setColor(Color.WHITE);
-                tp.setTextSize(15);
-                tp.setTextAlign(Paint.Align.CENTER);
-                for (int i = 0; i < 8 && appPage * 8 + i < apps.size(); i++) {
-                  ResolveInfo r = apps.get(appPage * 8 + i);
-                  int x = 16 + (i % 4) * 120, y = 72 + (i / 4) * 94;
-                  Drawable d = r.loadIcon(ctx.getPackageManager());
-                  d.setBounds(x + 30, y, x + 90, y + 60);
-                  d.draw(c);
-                  String label = r.loadLabel(ctx.getPackageManager()).toString();
-                  c.drawText(label.length() > 12 ? label.substring(0, 11) + "…" : label, x + 60, y + 80, tp);
+                if (session == null) {
+                  if (ArCoreApk.getInstance().requestInstall(this, install) == ArCoreApk.InstallStatus.INSTALL_REQUESTED) {
+                    install = false;
+                    return;
+                  }
+                  session = new Session(this);
+                  Config c = new Config(session);
+                  c.setUpdateMode(Config.UpdateMode.BLOCKING);
+                  c.setFocusMode(Config.FocusMode.AUTO);
+                  c.setPlaneFindingMode(Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL);
+                  c.setLightEstimationMode(Config.LightEstimationMode.DISABLED);
+                  session.configure(c);
                 }
-                drawTile(c, "السابق", 16, 268, 248, 312, 20, 0xff1d4666);
-                drawTile(c, "التالي", 264, 268, 496, 312, 20, 0xff1d4666);
-              } else if (activeTool == ToolMode.ENV) {
-                drawTile(c, "غرفتي (AR)", 16, 76, 248, 136, 22, envMode == 0 ? 0xff00897b : 0xff1d4666);
-                drawTile(c, "سماء الليل", 264, 76, 496, 136, 22, envMode == 1 ? 0xff00897b : 0xff1d4666);
-                drawTile(c, "غروب صحراوي", 16, 146, 248, 206, 22, envMode == 2 ? 0xff00897b : 0xff1d4666);
-                drawTile(c, "أورورا ليلية", 264, 146, 496, 206, 22, envMode == 3 ? 0xff00897b : 0xff1d4666);
-                drawTile(c, "الساعة", 16, 224, 168, 304, 22, 0xff37474f);
-                drawTile(c, "الحاسبة", 180, 224, 332, 304, 22, 0xff37474f);
-                drawTile(c, "إعادة مسح", 344, 224, 496, 304, 20, 0xff5d4037);
-              } else if (activeTool == ToolMode.CLOCK) {
-                drawTile(c, clock, 16, 88, 496, 298, 84, 0xff1d4666);
-              } else if (activeTool == ToolMode.STOPWATCH) {
-                drawTile(c, stopwatchText(), 16, 82, 496, 206, 74, 0xff1d4666);
-                drawTile(c, watchStart > 0 ? "إيقاف" : "ابدأ", 264, 224, 496, 308, 32, 0xff00897b);
-                drawTile(c, "تصفير", 16, 224, 248, 308, 32, 0xffc62828);
-              } else if (activeTool == ToolMode.CALC) {
-                String[] keys = {"7","8","9","/","4","5","6","*","1","2","3","-","C","0","=","+"};
-                drawTile(c, entry, 16, 68, 496, 116, 30, 0xff102027);
-                for (int i = 0; i < 16; i++) {
-                  float x = 16 + (i % 4) * 122, y = 122 + (i / 4) * 49;
-                  drawTile(c, keys[i], x, y, x + 114, y + 44, 26, 0xff1d4666);
-                }
-              }
-            drawResizeHandle(c);
-          }
-
-          private void drawResizeHandle(Canvas c) {
-              drawTile(c, "⤡", 468, 284, 510, 318, 24, 0xff00897b);
-            }
-
-            private String toolTitle() {
-              switch (activeTool) {
-                case WEB: return "متصفح / يوتيوب";
-                case APPS: return "تطبيقات الهاتف";
-                case ENV: return "الخلفيات والمسح";
-                case CLOCK: return "الساعة";
-                case STOPWATCH: return "ساعة إيقاف";
-                case CALC: return "الحاسبة";
-                default: return "الرئيسية";
+                session.resume();
+                view.onResume();
+              } catch (Exception e) {
+                Toast.makeText(this, "ARCore: " + e, Toast.LENGTH_LONG).show();
               }
             }
 
-            private void drawTile(Canvas c, String label, float l, float t, float r, float b, float size, int color) {
-              Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-              p.setColor(color);
-              c.drawRoundRect(l, t, r, b, 15, 15, p);
-              p.setColor(Color.WHITE);
+            @Override protected void onPause() {
+              super.onPause();
+              view.onPause();
+              if (session != null) session.pause();
+            }
+
+
+            int page, skyTex;
+            boolean night;
+            String shown = "", entry = "0", op = "";
+            double acc;
+            long watchStart, watchTotal;
+            final Bitmap ui = Bitmap.createBitmap(512, 320, Bitmap.Config.ARGB_8888);
+            static final String[] KEYS = {"7","8","9","/","4","5","6","*","1","2","3","-","C","0","=","+"};
+
+            void tile(Canvas c, String label, float l, float t, float r, float b, float size) {
+              Paint p = new Paint(1);
+              p.setColor(0xff1d4666);
+              c.drawRoundRect(l, t, r, b, 16, 16, p);
+              p.setColor(-1);
               p.setTextSize(size);
               p.setTextAlign(Paint.Align.CENTER);
-              c.drawText(label, (l + r) * 0.5f, (t + b) * 0.5f + size * 0.34f, p);
+              c.drawText(label, (l + r) / 2, (t + b) / 2 + size / 3, p);
             }
 
-            public void pressCalc(String k) {
+            String watch() {
+              long ms = watchTotal + (watchStart > 0 ? android.os.SystemClock.uptimeMillis() - watchStart : 0);
+              return String.format(java.util.Locale.US, "%02d:%02d", ms / 60000, ms / 1000 % 60);
+            }
+
+            java.util.List<android.content.pm.ResolveInfo> apps;
+            int appPage;
+            boolean dragging;
+            float dragDist;
+            Pose dragPose;
+
+            void loadApps() {
+              if (apps != null) return;
+              android.content.Intent q = new android.content.Intent(android.content.Intent.ACTION_MAIN)
+                  .addCategory(android.content.Intent.CATEGORY_LAUNCHER);
+              apps = getPackageManager().queryIntentActivities(q, 0);
+              apps.sort((a, b) -> a.loadLabel(getPackageManager()).toString()
+                  .compareToIgnoreCase(b.loadLabel(getPackageManager()).toString()));
+            }
+
+            void open(android.content.Intent i) {
+              runOnUiThread(() -> {
+                try { startActivity(i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)); }
+                catch (Exception e) { Toast.makeText(this, "ما قدرت أفتحه", Toast.LENGTH_SHORT).show(); }
+              });
+            }
+
+            void dock(Canvas c, String clock) {
+              Paint p = new Paint(1);
+              p.setColor(0xe6333a42);
+              c.drawRoundRect(4, 96, 508, 226, 40, 40, p);
+              p.setColor(-1);
+              p.setTextAlign(Paint.Align.CENTER);
+              p.setTextSize(30);
+              c.drawText(clock.substring(0, 5), 62, 158, p);
+              p.setTextSize(18);
+              p.setColor(0xffb8c0c8);
+              int battery = ((android.os.BatteryManager) getSystemService(BATTERY_SERVICE)).getIntProperty(4);
+              c.drawText("البطارية " + battery + "%", 62, 190, p);
+              String[] icons = {"▶", "◎", "▦", "•••"}, names = {"YouTube", "المتصفح", "التطبيقات", "المزيد"};
+              int[] colors = {0xffe53935, 0xff1e88e5, 0xfff57c00, 0xff78909c};
+              for (int i = 0; i < 4; i++) {
+                float x = 128 + i * 94;
+                p.setColor(colors[i]);
+                c.drawRoundRect(x + 10, 112, x + 82, 184, 18, 18, p);
+                p.setColor(-1);
+                p.setTextSize(34);
+                c.drawText(icons[i], x + 46, 160, p);
+                p.setTextSize(18);
+                c.drawText(names[i], x + 46, 212, p);
+              }
+              p.setColor(0xe6ffffff);
+              c.drawRoundRect(166, 256, 346, 274, 9, 9, p);
+              tile(c, "−", 90, 240, 150, 294, 36);
+              tile(c, "+", 362, 240, 422, 294, 36);
+            }
+
+            void appGrid(Canvas c) {
+              loadApps();
+              Paint p = new Paint(1);
+              p.setColor(-1);
+              p.setTextSize(17);
+              p.setTextAlign(Paint.Align.CENTER);
+              for (int i = 0; i < 8 && appPage * 8 + i < apps.size(); i++) {
+                android.content.pm.ResolveInfo r = apps.get(appPage * 8 + i);
+                int x = 16 + (i % 4) * 120, y = 76 + (i / 4) * 94;
+                android.graphics.drawable.Drawable d = r.loadIcon(getPackageManager());
+                d.setBounds(x + 30, y, x + 90, y + 60);
+                d.draw(c);
+                String n = r.loadLabel(getPackageManager()).toString();
+                c.drawText(n.length() > 13 ? n.substring(0, 12) + "…" : n, x + 60, y + 80, p);
+              }
+              tile(c, "السابق", 16, 268, 248, 312, 24);
+              tile(c, "التالي", 264, 268, 496, 312, 24);
+            }
+
+            float scale = 1;
+            boolean touching;
+            long touchStart;
+            int webId;
+            android.graphics.SurfaceTexture webTex;
+            android.webkit.WebView web;
+            android.app.Presentation screen2;
+            android.hardware.display.VirtualDisplay display;
+            final float[] st = new float[16];
+            final FloatBuffer webQuad = buf(-.4f,-.25f, .4f,-.25f, -.4f,.147f, .4f,.147f), webUv = buf(new float[8]);
+
+            // our own hidden screen: a web page drawn into a texture inside the window
+            void createWeb() {
+              webId = texture(36197);
+              webTex = new android.graphics.SurfaceTexture(webId);
+              webTex.setDefaultBufferSize(1280, 636);
+              android.view.Surface surface = new android.view.Surface(webTex);
+              runOnUiThread(() -> {
+                if (display != null) display.release();
+                if (screen2 != null) screen2.dismiss();
+                android.hardware.display.DisplayManager dmg = (android.hardware.display.DisplayManager) getSystemService(DISPLAY_SERVICE);
+                display = dmg.createVirtualDisplay("shaheen", 1280, 636, 240, surface, 2 | 8);
+                screen2 = new android.app.Presentation(this, display.getDisplay());
+                web = new android.webkit.WebView(screen2.getContext());
+                web.getSettings().setJavaScriptEnabled(true);
+                web.getSettings().setDomStorageEnabled(true);
+                web.getSettings().setMediaPlaybackRequiresUserGesture(false);
+                web.setWebViewClient(new android.webkit.WebViewClient());
+                screen2.setContentView(web);
+                screen2.show();
+              });
+            }
+
+            void browse(String url) {
+              page = 6;
+              runOnUiThread(() -> { if (web != null) web.loadUrl(url); });
+            }
+
+            void touch(int action, float x, float y) {
+              long now = android.os.SystemClock.uptimeMillis();
+              if (action == 0) touchStart = now;
+              long begun = touchStart;
+              float px = x / 512 * 1280, py = (y - 66) / 254 * 636;
+              runOnUiThread(() -> {
+                if (screen2 == null) return;
+                android.view.MotionEvent ev = android.view.MotionEvent.obtain(begun, now, action, px, py, 0);
+                ev.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+                screen2.getWindow().getDecorView().dispatchTouchEvent(ev);
+                ev.recycle();
+              });
+            }
+
+            void drawWeb(float[] m) {
+              float[] base = {0, 0, 1, 0, 0, 1, 1, 1}, out = new float[4];
+              for (int i = 0; i < 4; i++) {
+                Matrix.multiplyMV(out, 0, st, 0, new float[]{base[i * 2], base[i * 2 + 1], 0, 1}, 0);
+                webUv.put(i * 2, out[0]);
+                webUv.put(i * 2 + 1, out[1]);
+              }
+              draw(camProg, 36197, webId, webQuad, webUv, m);
+            }
+
+            android.widget.LinearLayout menu;
+            android.widget.TextView info;
+            android.widget.Button startButton, scanButton, linkButton;
+            volatile boolean menuOpen = true, scanning;
+
+            android.widget.Button button(String label, Runnable act) {
+              android.widget.Button b = new android.widget.Button(this);
+              b.setText(label);
+              b.setTextSize(20);
+              b.setOnClickListener(v -> act.run());
+              menu.addView(b, new android.widget.LinearLayout.LayoutParams(700, -2));
+              return b;
+            }
+
+            void buildMenu() {
+              menu = new android.widget.LinearLayout(this);
+              menu.setOrientation(android.widget.LinearLayout.VERTICAL);
+              menu.setGravity(android.view.Gravity.CENTER);
+              info = new android.widget.TextView(this);
+              info.setTextColor(0xffffffff);
+              info.setTextSize(20);
+              info.setGravity(android.view.Gravity.CENTER);
+              info.setText("شاهين VR");
+              menu.addView(info);
+              startButton = button("ابدأ", () -> { menuOpen = false; scanning = false; menu.setVisibility(View.GONE); });
+              scanButton = button("مسح الغرفة", () -> {
+                scanning = true;
+                startButton.setText("خلصت، ابدأ");
+                scanButton.setVisibility(View.GONE);
+                linkButton.setVisibility(View.GONE);
+                menu.setBackgroundColor(0);
+                info.setText("لف بالموبايل ببطء على الأرض والحيطان");
+              });
+              linkButton = button("ربط Shizuku", this::link);
+              menu.setBackgroundColor(0xee0d2233);
+              addContentView(menu, new android.view.ViewGroup.LayoutParams(-1, -1));
+              rikka.shizuku.Shizuku.addRequestPermissionResultListener((code, result) ->
+                  info.setText(result == 0 ? "تم الربط مع Shizuku ✅" : "ما أعطيت الإذن لـ Shizuku"));
+            }
+
+            void link() {
+              try {
+                if (!rikka.shizuku.Shizuku.pingBinder()) info.setText("Shizuku مش شغال. افتحه واضغط Start");
+                else if (rikka.shizuku.Shizuku.checkSelfPermission() == 0) info.setText("تم الربط مع Shizuku ✅");
+                else rikka.shizuku.Shizuku.requestPermission(1);
+              } catch (Exception e) {
+                info.setText("ما قدرت أربط: " + e.getMessage());
+              }
+            }
+
+            void showMenu() {
+              menuOpen = true;
+              scanning = false;
+              startButton.setText("ابدأ");
+              scanButton.setVisibility(View.VISIBLE);
+              linkButton.setVisibility(View.VISIBLE);
+              info.setText("شاهين VR");
+              menu.setBackgroundColor(0xee0d2233);
+              menu.setVisibility(View.VISIBLE);
+            }
+
+            @Override public void onBackPressed() {
+              if (menuOpen) super.onBackPressed();
+              else showMenu();
+            }
+
+            void paintUi() {
+              String clock = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(new java.util.Date());
+              String state = page + " " + entry + (page == 1 ? clock : "") + (page == 3 ? watch() : "") + night + appPage;
+              GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, winTex);
+              if (state.equals(shown)) return;
+              shown = state;
+              Canvas c = new Canvas(ui);
+              c.drawColor(0, PorterDuff.Mode.CLEAR);
+              if (page == 0) {
+                dock(c, clock);
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, ui, 0);
+                return;
+              }
+              c.drawColor(0xf20d2233);
+              Paint p = new Paint(1);
+              p.setColor(0xfff2b544);
+              p.setTextSize(34);
+              p.setTextAlign(Paint.Align.CENTER);
+              c.drawText("شاهين VR", 256, 46, p);
+              if (page != 0) tile(c, "رجوع", 12, 10, 120, 60, 26);
+              tile(c, "−", 384, 10, 440, 60, 36);
+              tile(c, "+", 446, 10, 502, 60, 36);
+              if (page == 6) tile(c, "للخلف", 126, 10, 176, 60, 18);
+              if (page == 4) appGrid(c);
+              else if (page == 5) {
+                tile(c, "الساعة", 16, 76, 248, 188, 40);
+                tile(c, "الحاسبة", 264, 76, 496, 188, 40);
+                tile(c, "ساعة إيقاف", 16, 200, 248, 308, 34);
+                tile(c, night ? "غرفتي" : "سما الليل", 264, 200, 496, 308, 34);
+              } else if (page == 1) {
+                tile(c, clock, 16, 90, 496, 300, 90);
+              } else if (page == 2) {
+                tile(c, entry, 16, 68, 496, 116, 34);
+                for (int i = 0; i < 16; i++) {
+                  float x = 16 + (i % 4) * 122, y = 122 + (i / 4) * 49;
+                  tile(c, KEYS[i], x, y, x + 114, y + 44, 30);
+                }
+              } else if (page == 3) {
+                tile(c, watch(), 16, 80, 496, 210, 80);
+                tile(c, watchStart > 0 ? "وقّف" : "ابدأ", 264, 224, 496, 308, 36);
+                tile(c, "صفّر", 16, 224, 248, 308, 36);
+              }
+              GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, ui, 0);
+            }
+
+            // cursor position in window pixels
+            float[] onWindow(float[] res, float[] cursor) {
+              float[] screen = new float[8], out = new float[4];
+              for (int i = 0; i < 4; i++) {
+                Matrix.multiplyMV(out, 0, res, 0, new float[]{quad.get(i * 2), quad.get(i * 2 + 1), 0, 1}, 0);
+                if (out[3] <= 0) return null;
+                screen[i * 2] = (out[0] / out[3] + 1) / 2 * (w / 2);
+                screen[i * 2 + 1] = (1 - out[1] / out[3]) / 2 * h;
+              }
+              android.graphics.Matrix toUi = new android.graphics.Matrix();
+              if (!toUi.setPolyToPoly(screen, 0, new float[]{0, 320, 512, 320, 0, 0, 512, 0}, 0, 4)) return null;
+              float[] hit = cursor.clone();
+              toUi.mapPoints(hit);
+              return hit;
+            }
+
+            void key(String k) {
               if (k.equals("C")) { entry = "0"; op = ""; acc = 0; return; }
               if ("0123456789".contains(k)) {
                 if (entry.equals("0")) entry = k;
@@ -694,629 +454,71 @@ jobs:
                 if (op.equals("+")) acc += v;
                 else if (op.equals("-")) acc -= v;
                 else if (op.equals("*")) acc *= v;
-                else if (op.equals("/")) acc = v == 0 ? 0 : acc / v;
+                else if (op.equals("/")) acc /= v;
                 else acc = v;
               }
-              String val = acc == Math.rint(acc) && Math.abs(acc) < 1e14 ? String.valueOf((long) acc) : String.valueOf(acc);
-              if (k.equals("=")) { entry = val; op = ""; }
+              String shownValue = acc == Math.rint(acc) && Math.abs(acc) < 1e14 ? String.valueOf((long) acc) : String.valueOf(acc);
+              if (k.equals("=")) { entry = shownValue; op = ""; }
               else { op = k; entry = ""; }
             }
-          }
-          EOF
 
-          cat > "$PKG_DIR/Main.java" <<'EOF'
-          package com.shaheen.vr;
-
-          import android.app.Activity;
-          import android.app.Presentation;
-          import android.content.Intent;
-          import android.graphics.Bitmap;
-          import android.graphics.Canvas;
-          import android.graphics.Color;
-          import android.graphics.LinearGradient;
-          import android.opengl.Matrix;
-          import android.graphics.Paint;
-          import android.graphics.Shader;
-          import android.graphics.SurfaceTexture;
-          import android.hardware.display.DisplayManager;
-          import android.hardware.display.VirtualDisplay;
-          import android.opengl.GLES20;
-          import android.opengl.GLSurfaceView;
-          import android.opengl.GLUtils;
-          import android.os.Bundle;
-          import android.os.SystemClock;
-          import android.util.DisplayMetrics;
-          import android.util.Log;
-          import android.view.InputDevice;
-          import android.view.MotionEvent;
-          import android.view.Surface;
-          import android.view.View;
-          import android.webkit.WebSettings;
-          import android.webkit.WebView;
-          import android.webkit.WebViewClient;
-          import android.widget.Toast;
-
-          import com.google.ar.core.ArCoreApk;
-          import com.google.ar.core.Camera;
-          import com.google.ar.core.Config;
-          import com.google.ar.core.Coordinates2d;
-          import com.google.ar.core.Frame;
-          import com.google.ar.core.Pose;
-          import com.google.ar.core.Session;
-          import com.google.ar.core.TrackingState;
-
-          import java.nio.ByteBuffer;
-          import java.nio.ByteOrder;
-          import java.nio.FloatBuffer;
-          import java.util.List;
-          import java.util.Random;
-
-          import javax.microedition.khronos.egl.EGLConfig;
-          import javax.microedition.khronos.opengles.GL10;
-
-          public class Main extends Activity implements GLSurfaceView.Renderer {
-            private GLSurfaceView glView;
-            private Session session;
-            private boolean installPrompt = true;
-
-            private final VrCoreEngine vrEngine = new VrCoreEngine();
-            private final WindowManagerVr winMgr = new WindowManagerVr();
-            private final HandGestureTracker handTracker = new HandGestureTracker();
-
-            private int w = 1, h = 1;
-            private int camTex, winTex, dockTex, camProg, winProg, ptProg;
-            private final int[] envTex = new int[4];
-
-            private final FloatBuffer ndc = buf(-1,-1, 1,-1, -1,1, 1,1);
-            private final FloatBuffer camUv = buf(new float[8]);
-            private final FloatBuffer winQuad = buf(-0.46f,-0.28f, 0.46f,-0.28f, -0.46f,0.28f, 0.46f,0.28f);
-            private final FloatBuffer dockQuad = buf(-0.48f,-0.22f, 0.48f,-0.22f, -0.48f,0.22f, 0.48f,0.22f);
-            private final FloatBuffer winUv = buf(0,1, 1,1, 0,0, 1,0);
-            private final FloatBuffer webQuad = buf(-0.46f,-0.28f, 0.46f,-0.28f, -0.46f,0.16f, 0.46f,0.16f);
-            private final FloatBuffer webUv = buf(new float[8]);
-
-            private final Bitmap winBmp = Bitmap.createBitmap(512, 320, Bitmap.Config.ARGB_8888);
-            private final Bitmap dockBmp = Bitmap.createBitmap(512, 320, Bitmap.Config.ARGB_8888);
-
-            private int webTexId;
-            private SurfaceTexture webTex;
-            private Surface webSurface;
-            private WebView webView;
-            private Presentation webPresentation;
-            private VirtualDisplay webDisplay;
-            private final float[] webTransform = new float[16];
-            private boolean webTouching = false;
-            private boolean resizing = false;
-            private float resizeStartDist = 1f, resizeStartScale = 1f;
-            private long webTouchDownMs = 0;
-
-            private static FloatBuffer buf(float... v) {
-              FloatBuffer b = ByteBuffer.allocateDirect(v.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
-              b.put(v).position(0);
-              return b;
-            }
-
-            @Override
-            protected void onCreate(Bundle savedInstanceState) {
-              super.onCreate(savedInstanceState);
-              glView = new GLSurfaceView(this);
-              glView.setEGLContextClientVersion(2);
-              glView.setPreserveEGLContextOnPause(true);
-              glView.setRenderer(this);
-
-              DisplayMetrics dm = getResources().getDisplayMetrics();
-              int longSide = Math.max(dm.widthPixels, dm.heightPixels);
-              int shortSide = Math.min(dm.widthPixels, dm.heightPixels);
-              glView.getHolder().setFixedSize(1600, 1600 * shortSide / Math.max(1, longSide));
-              setContentView(glView);
-
-              getWindow().addFlags(128);
-              getWindow().getDecorView().setSystemUiVisibility(
-                  View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
-
-              handTracker.init(this);
-            }
-
-            @Override
-            protected void onResume() {
-              super.onResume();
-              if (checkSelfPermission(android.Manifest.permission.CAMERA) != 0) {
-                requestPermissions(new String[]{android.Manifest.permission.CAMERA}, 1);
-                return;
-              }
-              try {
-                if (session == null) {
-                  if (ArCoreApk.getInstance().requestInstall(this, installPrompt) == ArCoreApk.InstallStatus.INSTALL_REQUESTED) {
-                    installPrompt = false;
-                    return;
-                  }
-                  session = new Session(this);
-                  Config cfg = new Config(session);
-                  cfg.setUpdateMode(Config.UpdateMode.BLOCKING);
-                  cfg.setFocusMode(Config.FocusMode.AUTO);
-                  cfg.setPlaneFindingMode(Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL);
-                  cfg.setLightEstimationMode(Config.LightEstimationMode.DISABLED);
-                  session.configure(cfg);
-                  vrEngine.beginScanIfNeeded();
-                }
-                session.resume();
-                glView.onResume();
-              } catch (Exception e) {
-                Toast.makeText(this, "ARCore: " + e.getMessage(), Toast.LENGTH_LONG).show();
-              }
-            }
-
-            @Override
-            protected void onPause() {
-              super.onPause();
-              glView.onPause();
-              if (session != null) session.pause();
-            }
-
-            @Override
-            protected void onDestroy() {
-              super.onDestroy();
-              releaseWeb();
-              handTracker.shutdown();
-            }
-
-            private void releaseWeb() {
-              runOnUiThread(() -> {
-                if (webPresentation != null) { try { webPresentation.dismiss(); } catch (Exception ignored) {} webPresentation = null; }
-                if (webDisplay != null) { try { webDisplay.release(); } catch (Exception ignored) {} webDisplay = null; }
-                if (webView != null) { try { webView.destroy(); } catch (Exception ignored) {} webView = null; }
-              });
-              if (webSurface != null) { webSurface.release(); webSurface = null; }
-              if (webTex != null) { webTex.release(); webTex = null; }
-            }
-
-            private void initWeb() {
-              releaseWeb();
-              webTexId = genTex(36197);
-              webTex = new SurfaceTexture(webTexId);
-              webTex.setDefaultBufferSize(1280, 636);
-              webSurface = new Surface(webTex);
-              Surface s = webSurface;
-              runOnUiThread(() -> {
-                try {
-                  DisplayManager dm = (DisplayManager) getSystemService(DISPLAY_SERVICE);
-                  webDisplay = dm.createVirtualDisplay("shaheen_os_web", 1280, 636, 240, s,
-                      DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY | DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION);
-                  webPresentation = new Presentation(this, webDisplay.getDisplay());
-                  webView = new WebView(webPresentation.getContext());
-                  WebSettings ws = webView.getSettings();
-                  ws.setJavaScriptEnabled(true);
-                  ws.setDomStorageEnabled(true);
-                  ws.setMediaPlaybackRequiresUserGesture(false);
-                  webView.setWebViewClient(new WebViewClient());
-                  webPresentation.setContentView(webView);
-                  webPresentation.show();
-                } catch (Exception e) {
-                  Log.e("ShaheenOS", "Web init failed", e);
-                }
-              });
-            }
-
-            private void openUrl(String url) {
-              winMgr.activeTool = WindowManagerVr.ToolMode.WEB;
-              runOnUiThread(() -> { if (webView != null) webView.loadUrl(url); });
-            }
-
-            private void dispatchWebTouch(int action, float x, float y) {
-              long now = SystemClock.uptimeMillis();
-              if (action == MotionEvent.ACTION_DOWN) webTouchDownMs = now;
-              float px = Math.max(0, Math.min(1280, x / 512f * 1280f));
-              float py = Math.max(0, Math.min(636, (y - 62f) / 258f * 636f));
-              runOnUiThread(() -> {
-                if (webPresentation == null) return;
-                MotionEvent ev = MotionEvent.obtain(webTouchDownMs, now, action, px, py, 0);
-                ev.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-                webPresentation.getWindow().getDecorView().dispatchTouchEvent(ev);
-                ev.recycle();
-              });
-            }
-
-            @Override
-            public void onSurfaceCreated(GL10 gl, EGLConfig config) {
-              String vs = "attribute vec4 p;attribute vec2 t;uniform mat4 m;varying vec2 v;void main(){gl_Position=m*p;v=t;}";
-              camProg = linkProgram(vs, "#extension GL_OES_EGL_image_external : require\nprecision mediump float;uniform samplerExternalOES s;varying vec2 v;void main(){gl_FragColor=texture2D(s,v);}");
-              winProg = linkProgram(vs, "precision mediump float;uniform sampler2D s;varying vec2 v;void main(){gl_FragColor=texture2D(s,v);}");
-              ptProg = linkProgram(
-                  "attribute vec3 p;uniform mat4 m;void main(){gl_Position=m*vec4(p,1.0);gl_PointSize=10.0;}",
-                  "precision mediump float;void main(){gl_FragColor=vec4(0.39,1.0,0.85,0.85);}");
-
-              camTex = genTex(36197);
-              winTex = genTex(GLES20.GL_TEXTURE_2D);
-              dockTex = genTex(GLES20.GL_TEXTURE_2D);
-
-              envTex[1] = buildEnv(0xff020916, 0xff0f2744, true);
-              envTex[2] = buildEnv(0xff311b92, 0xffff7043, false);
-              envTex[3] = buildEnv(0xff00191e, 0xff00796b, true);
-              initWeb();
-            }
-
-            @Override
-            public void onSurfaceChanged(GL10 gl, int width, int height) {
-              w = Math.max(1, width);
-              h = Math.max(1, height);
-            }
-
-            @Override
-            public void onDrawFrame(GL10 gl) {
-              GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
-              if (session == null) return;
-              try {
-                int eyeW = w / 2;
-                session.setCameraTextureName(camTex);
-                session.setDisplayGeometry(getWindowManager().getDefaultDisplay().getRotation(), eyeW, h);
-                Frame frame = session.update();
-                Camera cam = frame.getCamera();
-
-                ndc.position(0);
-                camUv.position(0);
-                frame.transformCoordinates2d(Coordinates2d.OPENGL_NORMALIZED_DEVICE_COORDINATES, ndc, Coordinates2d.TEXTURE_NORMALIZED, camUv);
-                ndc.position(0);
-                camUv.position(0);
-
-                vrEngine.updateRoomScan(session, frame);
-                handTracker.submitFrame(frame);
-
-                HandGestureTracker.GestureState gs = handTracker.compute(frame, eyeW, h, raw -> {
-                  FloatBuffer out = buf(new float[8]);
-                  frame.transformCoordinates2d(Coordinates2d.IMAGE_PIXELS, buf(raw), Coordinates2d.VIEW, out);
-                  float[] q = new float[8];
-                  for (int i = 0; i < 8; i++) q[i] = out.get(i);
-                  return q;
-                });
-
-                boolean tracking = cam.getTrackingState() == TrackingState.TRACKING;
-
-                if (tracking && winMgr.dockAnchor == null) {
-                  winMgr.dockAnchor = vrEngine.createFrontAnchor(session, cam, 1.15f, -0.34f);
-                }
-                if (tracking && winMgr.winAnchor == null) {
-
-                  winMgr.winScale = vrEngine.loadSavedScale(this, "win");
-                  winMgr.winDepth = vrEngine.loadSavedDepth(this, "win");
-                  if (winMgr.winAnchor == null) winMgr.winAnchor = vrEngine.createFrontAnchor(session, cam, winMgr.winDepth, 0.08f);
-                }
-
-                float[] proj = new float[16], vm = new float[16], vp = new float[16];
-                cam.getProjectionMatrix(proj, 0, 0.05f, 50f);
-                cam.getViewMatrix(vm, 0);
-                Matrix.multiplyMM(vp, 0, proj, 0, vm, 0);
-
-                // Release drag on pinch release
-                if (gs.justReleased) {
-                  if (winMgr.draggingWindow && tracking && winMgr.dragPose != null) {
-                    if (winMgr.winAnchor != null) winMgr.winAnchor.detach();
-                    winMgr.winAnchor = vrEngine.anchorAt(session, winMgr.dragPose);
-                    vrEngine.saveWindowPose(this, "win", winMgr.dragPose, winMgr.winScale, winMgr.winDepth);
-                  }
-                  if (winMgr.draggingDock && tracking && winMgr.dragPose != null) {
-                    if (winMgr.dockAnchor != null) winMgr.dockAnchor.detach();
-                    winMgr.dockAnchor = session.createAnchor(winMgr.dragPose);
-                    vrEngine.saveWindowPose(this, "dock", winMgr.dragPose, 1.0f, 1.15f);
-                  }
-                  winMgr.draggingWindow = false;
-                  winMgr.draggingDock = false;
-                  if (resizing && winMgr.winAnchor != null) {
-                    vrEngine.saveWindowPose(this, "win", winMgr.winAnchor.getPose(), winMgr.winScale, winMgr.winDepth);
-                  }
-                  resizing = false;
-                }
-
-                // Compute Dock MVP
-                float[] dockMvp = new float[16];
-                boolean dockVisible = false;
-                if (tracking && winMgr.dockAnchor != null) {
-                  Pose dp = winMgr.dockAnchor.getPose();
-                  if (winMgr.draggingDock && gs.cursor != null) {
-                    winMgr.dragPose = vrEngine.computeDragPose(session, cam, frame, gs.cursor, eyeW, h, 1.15f, false);
-                    dp = winMgr.dragPose;
-                  }
-                  float[] m = new float[16], mv = new float[16];
-                  dp.toMatrix(m, 0);
-                  Matrix.multiplyMM(mv, 0, vm, 0, m, 0);
-                  Matrix.multiplyMM(dockMvp, 0, proj, 0, mv, 0);
-                  dockVisible = true;
-                }
-
-                // Compute Window MVP
-                float[] winMvp = new float[16];
-                boolean winVisible = false;
-                if (tracking && winMgr.winAnchor != null && winMgr.activeTool != WindowManagerVr.ToolMode.NONE) {
-                  Pose wp = winMgr.winAnchor.getPose();
-                  if (winMgr.draggingWindow && gs.cursor != null) {
-                    winMgr.dragPose = vrEngine.computeDragPose(session, cam, frame, gs.cursor, eyeW, h, winMgr.winDepth, winMgr.snapToPlanes);
-                    wp = winMgr.dragPose;
-                  }
-                  float[] m = new float[16], mv = new float[16];
-                  wp.toMatrix(m, 0);
-                  float curveBoost = winMgr.shapeStyle == WindowManagerVr.ShapeStyle.THEATER ? 1.38f : (winMgr.shapeStyle == WindowManagerVr.ShapeStyle.CURVED ? 1.12f : 1.0f);
-                  Matrix.scaleM(m, 0, winMgr.winScale * curveBoost, winMgr.winScale * curveBoost, 1f);
-                  Matrix.multiplyMM(mv, 0, vm, 0, m, 0);
-                  Matrix.multiplyMM(winMvp, 0, proj, 0, mv, 0);
-                  winVisible = true;
-                }
-
-                // Resize by dragging the corner handle
-                if (resizing && gs.pinching && gs.cursor != null && winVisible) {
-                  float[] c = centerOnScreen(winMvp, eyeW);
-                  if (c != null) {
-                    float dist = (float) Math.hypot(gs.cursor[0] - c[0], gs.cursor[1] - c[1]);
-                    winMgr.winScale = Math.max(0.5f, Math.min(2.6f, resizeStartScale * dist / resizeStartDist));
-                  }
-                }
-
-                // Dispatch WebView touch
-                if (webTouching) {
-                  float[] hit = (winVisible && gs.cursor != null) ? mapToUi(winMvp, gs.cursor, eyeW) : null;
-                  if (!gs.pinching || hit == null) {
-                    webTouching = false;
-                    dispatchWebTouch(hit == null ? MotionEvent.ACTION_CANCEL : MotionEvent.ACTION_UP, 0, 0);
-                  } else {
-                    dispatchWebTouch(MotionEvent.ACTION_MOVE, hit[0], hit[1]);
-                  }
-                }
-
-                // Handle Pinch Click
-                if (gs.justPinched && gs.cursor != null) {
-                  float[] winHit = winVisible ? mapToUi(winMvp, gs.cursor, eyeW) : null;
-                  float[] dockHit = dockVisible ? mapToUi(dockMvp, gs.cursor, eyeW) : null;
-
-                  if (winHit != null && inBounds(winHit)) {
-                    float[] c = centerOnScreen(winMvp, eyeW);
-                    if (winHit[0] >= 468 && winHit[1] >= 284 && c != null) {
-                      resizing = true;
-                      resizeStartScale = winMgr.winScale;
-                      resizeStartDist = Math.max(20f, (float) Math.hypot(gs.cursor[0] - c[0], gs.cursor[1] - c[1]));
-                    } else if (winMgr.activeTool == WindowManagerVr.ToolMode.WEB && winHit[1] > 62) {
-                      webTouching = true;
-                      dispatchWebTouch(MotionEvent.ACTION_DOWN, winHit[0], winHit[1]);
-                    } else if (!handleWindowTap(winHit[0], winHit[1]) && winMgr.winAnchor != null && vrEngine.getScanPhase() != VrCoreEngine.ScanPhase.LOCKED) {
-                      winMgr.draggingWindow = true;
-                      winMgr.dragPose = winMgr.winAnchor.getPose();
-                    }
-                  } else if (dockHit != null && inBounds(dockHit)) {
-                    if (!handleDockTap(dockHit[0], dockHit[1], cam) && winMgr.dockAnchor != null && vrEngine.getScanPhase() != VrCoreEngine.ScanPhase.LOCKED) {
-                      winMgr.draggingDock = true;
-                      winMgr.dragPose = winMgr.dockAnchor.getPose();
-                    }
-                  }
-                }
-
-                // Upload UI textures
-                GLES20.glEnable(GLES20.GL_BLEND);
-                GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA);
-
-                winMgr.paintDock(this, dockBmp, vrEngine);
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, dockTex);
-                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, dockBmp, 0);
-
-                if (winMgr.activeTool != WindowManagerVr.ToolMode.NONE) {
-                  winMgr.paintWindow(this, winBmp, vrEngine);
-                  GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, winTex);
-                  GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, winBmp, 0);
-                }
-
-                if (webTex != null) {
-                  try {
-                    webTex.updateTexImage();
-                    webTex.getTransformMatrix(webTransform);
-                  } catch (Exception ignored) {}
-                }
-
-                float[] identity = new float[16];
-                Matrix.setIdentityM(identity, 0);
-
-                List<float[]> scanPts = vrEngine.getPlaneGridPoints();
-                FloatBuffer ptsBuf = null;
-                if (!scanPts.isEmpty() && vrEngine.getScanPhase() != VrCoreEngine.ScanPhase.LOCKED) {
-                  float[] flat = new float[scanPts.size() * 3];
-                  for (int i = 0; i < scanPts.size(); i++) {
-                    flat[i * 3] = scanPts.get(i)[0];
-                    flat[i * 3 + 1] = scanPts.get(i)[1];
-                    flat[i * 3 + 2] = scanPts.get(i)[2];
-                  }
-                  ptsBuf = buf(flat);
-                }
-
-                // Render Stereo Eyes
-                for (int eye = 0; eye < 2; eye++) {
-                  GLES20.glViewport(eye * eyeW, 0, eyeW, h);
-
-                  if (winMgr.envMode > 0 && winMgr.envMode < 4) {
-                    drawQuad(winProg, GLES20.GL_TEXTURE_2D, envTex[winMgr.envMode], ndc, winUv, identity);
-                  } else {
-                    drawQuad(camProg, 36197, camTex, ndc, camUv, identity);
-                  }
-
-                  if (ptsBuf != null) {
-                    GLES20.glDisableVertexAttribArray(1);
-                    GLES20.glUseProgram(ptProg);
-                    GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(ptProg, "m"), 1, false, vp, 0);
-                    GLES20.glVertexAttribPointer(0, 3, GLES20.GL_FLOAT, false, 0, ptsBuf);
-                    GLES20.glEnableVertexAttribArray(0);
-                    GLES20.glDrawArrays(GLES20.GL_POINTS, 0, scanPts.size());
-                  }
-
-                  if (winVisible) {
-                    drawQuad(winProg, GLES20.GL_TEXTURE_2D, winTex, winQuad, winUv, winMvp);
-                    if (winMgr.activeTool == WindowManagerVr.ToolMode.WEB && webTex != null) {
-                      drawWeb(winMvp);
-                    }
-                  }
-
-                  if (dockVisible) {
-                    drawQuad(winProg, GLES20.GL_TEXTURE_2D, dockTex, dockQuad, winUv, dockMvp);
-                  }
-
-                  if (gs.cursor != null) {
-                    int s = gs.pinching ? 14 : 24;
-                    GLES20.glEnable(GLES20.GL_SCISSOR_TEST);
-                    GLES20.glScissor(
-                        eye * eyeW + Math.max(0, Math.min(eyeW - s, (int) gs.cursor[0] - s / 2)),
-                        Math.max(0, Math.min(h - s, h - (int) gs.cursor[1] - s / 2)),
-                        s, s);
-                    if (gs.pinching) GLES20.glClearColor(0.39f, 1.0f, 0.85f, 1f);
-                    else GLES20.glClearColor(0.95f, 0.71f, 0.27f, 1f);
-                    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
-                    GLES20.glClearColor(0, 0, 0, 1);
-                    GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
-                  }
-                }
-              } catch (Exception e) {
-                Log.e("ShaheenOS", "frame err", e);
-              }
-            }
-
-            private boolean inBounds(float[] pt) {
-              return pt != null && pt[0] >= 0 && pt[0] <= 512 && pt[1] >= 0 && pt[1] <= 320;
-            }
-
-            private boolean handleDockTap(float x, float y, Camera cam) {
-              if (y > 235) {
-                if (x >= 24 && x <= 140) {
-                  winMgr.winScale = x < 82 ? Math.max(0.5f, winMgr.winScale - 0.2f) : Math.min(2.6f, winMgr.winScale + 0.2f);
+            // returns false when the pinch should move the window
+            boolean tap(float x, float y) {
+              if (x < 0 || x > 512 || y < 0 || y > 320) return true;
+              if (page == 0) {
+                if (y > 232) {
+                  if (x > 80 && x < 160) scale = Math.max(.5f, scale - .2f);
+                  else if (x > 352 && x < 432) scale = Math.min(3f, scale + .2f);
+                  else if (x > 160 && x < 352) return false;
                   return true;
                 }
-                if (x >= 156 && x <= 280) {
-                  winMgr.winDepth = x < 218 ? Math.max(0.65f, winMgr.winDepth - 0.35f) : Math.min(3.5f, winMgr.winDepth + 0.35f);
-                  if (session != null && cam != null && cam.getTrackingState() == TrackingState.TRACKING) {
-                    if (winMgr.winAnchor != null) winMgr.winAnchor.detach();
-                    winMgr.winAnchor = vrEngine.createFrontAnchor(session, cam, winMgr.winDepth, 0.08f);
-                  }
-                  return true;
-                }
-                return false; // Grab bar -> drag dock
-              }
-              if (x >= 156) {
-                int slot = Math.min(4, (int) ((x - 156) / 68));
-                if (slot == 0) openUrl("https://m.youtube.com");
-                else if (slot == 1) openUrl("https://www.google.com");
-                else if (slot == 2) winMgr.activeTool = WindowManagerVr.ToolMode.APPS;
-                else if (slot == 3) winMgr.activeTool = WindowManagerVr.ToolMode.ENV;
-                else if (slot == 4) vrEngine.toggleLock();
+                if (y < 96 || y > 226 || x < 128) return true;
+                int i = (int) ((x - 128) / 94);
+                if (i == 0) browse("https://m.youtube.com");
+                else if (i == 1) browse("https://www.google.com");
+                else if (i == 2) page = 4;
+                else if (i == 3) page = 5;
                 return true;
               }
-              return false;
-            }
-
-            private boolean handleWindowTap(float x, float y) {
-              if (y < 60) {
-                if (x < 112) {
-                  winMgr.activeTool = WindowManagerVr.ToolMode.NONE;
-                  runOnUiThread(() -> { if (webView != null) webView.loadUrl("about:blank"); });
-                  return true;
-                }
-                if (x >= 310 && x < 402) {
-                  WindowManagerVr.ShapeStyle[] vals = WindowManagerVr.ShapeStyle.values();
-                  winMgr.shapeStyle = vals[(winMgr.shapeStyle.ordinal() + 1) % vals.length];
-                  return true;
-                }
-                if (x >= 402 && session != null && winMgr.winAnchor != null) {
-                  vrEngine.saveWindowPose(this, "win", winMgr.winAnchor.getPose(), winMgr.winScale, winMgr.winDepth);
-                  runOnUiThread(() -> Toast.makeText(this, "تم حفظ حجم النافذة", Toast.LENGTH_SHORT).show());
-                  return true;
-                }
-                if (winMgr.activeTool == WindowManagerVr.ToolMode.WEB && x < 204) {
-                  runOnUiThread(() -> { if (webView != null && webView.canGoBack()) webView.goBack(); });
-                  return true;
-                }
-                return false; // Drag window
+              if (y < 66) {
+                if (x < 124) { page = 0; runOnUiThread(() -> { if (web != null) web.loadUrl("about:blank"); }); }
+                else if (x > 382) scale = x < 443 ? Math.max(.5f, scale - .2f) : Math.min(3f, scale + .2f);
+                else if (page == 6 && x < 196) runOnUiThread(() -> { if (web != null && web.canGoBack()) web.goBack(); });
+                else return false;
+                return true;
               }
-
-              if (winMgr.activeTool == WindowManagerVr.ToolMode.APPS) {
-                winMgr.loadApps(this);
+              if (page == 4) {
+                loadApps();
                 if (y > 262) {
-                  if (x < 256) winMgr.appPage = Math.max(0, winMgr.appPage - 1);
-                  else if ((winMgr.appPage + 1) * 8 < winMgr.apps.size()) winMgr.appPage++;
+                  if (x < 256) appPage = Math.max(0, appPage - 1);
+                  else if ((appPage + 1) * 8 < apps.size()) appPage++;
                 } else {
-                  int idx = winMgr.appPage * 8 + (y > 170 ? 4 : 0) + Math.max(0, Math.min(3, (int) ((x - 16) / 120)));
-                  if (idx < winMgr.apps.size()) {
-                    String pkg = winMgr.apps.get(idx).activityInfo.packageName;
-                    if (pkg.contains("youtube")) openUrl("https://m.youtube.com");
-                    else if (pkg.contains("chrome") || pkg.contains("browser")) openUrl("https://www.google.com");
-                    else {
-                      Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
-                      if (launch != null) runOnUiThread(() -> startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
-                    }
+                  int i = appPage * 8 + (y > 170 ? 4 : 0) + Math.max(0, Math.min(3, (int) ((x - 16) / 120)));
+                  if (i < apps.size()) {
+                    String pkg = apps.get(i).activityInfo.packageName;
+                    if (pkg.contains("youtube")) browse("https://m.youtube.com");
+                    else if (pkg.contains("chrome") || pkg.contains("browser")) browse("https://www.google.com");
+                    else runOnUiThread(() -> Toast.makeText(this, "هاد التطبيق لسه ما بيفتح جوا النظارة", Toast.LENGTH_SHORT).show());
                   }
                 }
-              } else if (winMgr.activeTool == WindowManagerVr.ToolMode.ENV) {
-                if (y < 140) winMgr.envMode = x < 256 ? 0 : 1;
-                else if (y < 212) winMgr.envMode = x < 256 ? 2 : 3;
-                else {
-                  if (x < 174) winMgr.activeTool = WindowManagerVr.ToolMode.CLOCK;
-                  else if (x < 338) winMgr.activeTool = WindowManagerVr.ToolMode.CALC;
-                  else vrEngine.rescanRoom();
-                }
-              } else if (winMgr.activeTool == WindowManagerVr.ToolMode.CALC && y > 122) {
-                String[] keys = {"7","8","9","/","4","5","6","*","1","2","3","-","C","0","=","+"};
-                int idx = (int) ((y - 122) / 49) * 4 + Math.min(3, (int) ((x - 16) / 122));
-                if (idx >= 0 && idx < 16) winMgr.pressCalc(keys[idx]);
-              } else if (winMgr.activeTool == WindowManagerVr.ToolMode.STOPWATCH && y > 224) {
-                long now = SystemClock.uptimeMillis();
-                if (x < 256) { winMgr.watchStart = 0; winMgr.watchTotal = 0; }
-                else if (winMgr.watchStart > 0) { winMgr.watchTotal += now - winMgr.watchStart; winMgr.watchStart = 0; }
-                else winMgr.watchStart = now;
+              } else if (page == 5) {
+                boolean right = x > 256, low = y > 194;
+                if (!low) page = right ? 2 : 1;
+                else if (right) night = !night;
+                else page = 3;
+              } else if (page == 2 && y > 122) {
+                int i = (int) ((y - 122) / 49) * 4 + Math.min(3, (int) ((x - 16) / 122));
+                if (i >= 0 && i < 16) key(KEYS[i]);
+              } else if (page == 3 && y > 224) {
+                long now = android.os.SystemClock.uptimeMillis();
+                if (x < 256) { watchStart = 0; watchTotal = 0; }
+                else if (watchStart > 0) { watchTotal += now - watchStart; watchStart = 0; }
+                else watchStart = now;
               }
               return true;
             }
 
-            private float[] centerOnScreen(float[] mvp, int eyeW) {
-              if (mvp[15] <= 0) return null;
-              return new float[]{(mvp[12] / mvp[15] + 1f) * 0.5f * eyeW, (1f - mvp[13] / mvp[15]) * 0.5f * h};
-            }
-
-            private float[] mapToUi(float[] mvp, float[] cursor, int eyeW) {
-              float[] screen = new float[8], out = new float[4];
-              for (int i = 0; i < 4; i++) {
-                Matrix.multiplyMV(out, 0, mvp, 0, new float[]{winQuad.get(i * 2), winQuad.get(i * 2 + 1), 0, 1}, 0);
-                if (out[3] <= 0) return null;
-                screen[i * 2] = (out[0] / out[3] + 1f) * 0.5f * eyeW;
-                screen[i * 2 + 1] = (1f - out[1] / out[3]) * 0.5f * h;
-              }
-              android.graphics.Matrix toUi = new android.graphics.Matrix();
-              if (!toUi.setPolyToPoly(screen, 0, new float[]{0, 320, 512, 320, 0, 0, 512, 0}, 0, 4)) return null;
-              float[] hit = cursor.clone();
-              toUi.mapPoints(hit);
-              return hit;
-            }
-
-            private void drawWeb(float[] mvp) {
-              float[] base = {0, 0, 1, 0, 0, 1, 1, 1}, out = new float[4];
-              for (int i = 0; i < 4; i++) {
-                Matrix.multiplyMV(out, 0, webTransform, 0, new float[]{base[i * 2], base[i * 2 + 1], 0, 1}, 0);
-                webUv.put(i * 2, out[0]);
-                webUv.put(i * 2 + 1, out[1]);
-              }
-              drawQuad(camProg, 36197, webTexId, webQuad, webUv, mvp);
-            }
-
-            private void drawQuad(int prog, int target, int tex, FloatBuffer pos, FloatBuffer uv, float[] mvp) {
-              GLES20.glUseProgram(prog);
-              GLES20.glBindTexture(target, tex);
-              GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(prog, "m"), 1, false, mvp, 0);
-              GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, pos);
-              GLES20.glVertexAttribPointer(1, 2, GLES20.GL_FLOAT, false, 0, uv);
-              GLES20.glEnableVertexAttribArray(0);
-              GLES20.glEnableVertexAttribArray(1);
-              GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
-            }
-
-            private static int genTex(int target) {
-              int[] id = new int[1];
-              GLES20.glGenTextures(1, id, 0);
-              GLES20.glBindTexture(target, id[0]);
-              GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
-              GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
-              GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-              return id[0];
-            }
-
-            private static int linkProgram(String vs, String fs) {
+            static int program(String vs, String fs) {
               int p = GLES20.glCreateProgram();
               String[] src = {vs, fs};
               for (int i = 0; i < 2; i++) {
@@ -1331,36 +533,278 @@ jobs:
               return p;
             }
 
-            private static int buildEnv(int top, int bottom, boolean stars) {
-              int tid = genTex(GLES20.GL_TEXTURE_2D);
-              Bitmap b = Bitmap.createBitmap(512, 256, Bitmap.Config.ARGB_8888);
-              Canvas c = new Canvas(b);
-              Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-              p.setShader(new LinearGradient(0, 0, 0, 256, top, bottom, Shader.TileMode.CLAMP));
-              c.drawRect(0, 0, 512, 256, p);
-              if (stars) {
-                Paint sp = new Paint(Paint.ANTI_ALIAS_FLAG);
-                sp.setColor(Color.WHITE);
-                Random r = new Random(99);
-                for (int i = 0; i < 220; i++) c.drawCircle(r.nextInt(512), r.nextInt(256), 1 + r.nextFloat(), sp);
+            static int texture(int target) {
+              int[] id = new int[1];
+              GLES20.glGenTextures(1, id, 0);
+              GLES20.glBindTexture(target, id[0]);
+              GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+              GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+              GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+              return id[0];
+            }
+
+            public void onSurfaceCreated(GL10 g, EGLConfig c) {
+              String vs = "attribute vec4 p;attribute vec2 t;uniform mat4 m;varying vec2 v;void main(){gl_Position=m*p;v=t;}";
+              camProg = program(vs, "#extension GL_OES_EGL_image_external : require\nprecision mediump float;uniform samplerExternalOES s;varying vec2 v;void main(){gl_FragColor=texture2D(s,v);}");
+              winProg = program(vs, "precision mediump float;uniform sampler2D s;varying vec2 v;void main(){gl_FragColor=texture2D(s,v);}");
+              camTex = texture(36197);
+              winTex = texture(GLES20.GL_TEXTURE_2D);
+              createWeb();
+              skyTex = texture(GLES20.GL_TEXTURE_2D);
+              Bitmap sky = Bitmap.createBitmap(1024, 512, Bitmap.Config.ARGB_8888);
+              Canvas sc = new Canvas(sky);
+              sc.drawColor(0xff081426);
+              Paint star = new Paint(1);
+              star.setColor(-1);
+              java.util.Random rnd = new java.util.Random(7);
+              for (int i = 0; i < 260; i++) sc.drawCircle(rnd.nextInt(1024), rnd.nextInt(512), 1 + rnd.nextFloat(), star);
+              GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, sky, 0);
+              shown = "";
+            }
+
+            public void onSurfaceChanged(GL10 g, int width, int height) {
+              w = width;
+              h = height;
+            }
+
+            void draw(int prog, int target, int tex, FloatBuffer pos, FloatBuffer uv, float[] m) {
+              GLES20.glUseProgram(prog);
+              GLES20.glBindTexture(target, tex);
+              GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(prog, "m"), 1, false, m, 0);
+              GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, pos);
+              GLES20.glVertexAttribPointer(1, 2, GLES20.GL_FLOAT, false, 0, uv);
+              GLES20.glEnableVertexAttribArray(0);
+              GLES20.glEnableVertexAttribArray(1);
+              GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+            }
+
+            static byte[] plane(Image.Plane p) {
+              ByteBuffer b = p.getBuffer();
+              byte[] out = new byte[b.remaining()];
+              b.get(out);
+              return out;
+            }
+
+            // half size colour picture straight from the camera planes, no JPEG step
+            static Bitmap small(byte[] y, byte[] u, byte[] v, int iw, int ih, int yRow, int cRow, int cStep) {
+              int ow = iw / 2, oh = ih / 2;
+              int[] px = new int[ow * oh];
+              for (int j = 0; j < oh; j++)
+                for (int i = 0; i < ow; i++) {
+                  int c = y[j * 2 * yRow + i * 2] & 255, k = j * cRow + i * cStep;
+                  int d = (u[k] & 255) - 128, e = (v[k] & 255) - 128;
+                  int r = c + ((359 * e) >> 8), g = c - ((88 * d + 183 * e) >> 8), bl = c + ((454 * d) >> 8);
+                  px[j * ow + i] = 0xff000000 | (Math.max(0, Math.min(255, r)) << 16)
+                      | (Math.max(0, Math.min(255, g)) << 8) | Math.max(0, Math.min(255, bl));
+                }
+              return Bitmap.createBitmap(px, ow, oh, Bitmap.Config.ARGB_8888);
+            }
+
+            float[] smooth;
+
+            long lastTrack;
+
+            void track(Frame f) {
+              long t = android.os.SystemClock.uptimeMillis();
+              if (hands == null || t - lastTrack < 50 || !busy.compareAndSet(false, true)) return;
+              lastTrack = t;
+              try (Image im = f.acquireCameraImage()) {
+                Image.Plane[] pl = im.getPlanes();
+                byte[] y = plane(pl[0]), u = plane(pl[1]), v = plane(pl[2]);
+                int yRow = pl[0].getRowStride(), cRow = pl[1].getRowStride(), cStep = pl[1].getPixelStride();
+                int iw = im.getWidth(), ih = im.getHeight();
+                worker.execute(() -> {
+                  try {
+                    Bitmap b = small(y, u, v, iw, ih, yRow, cRow, cStep);
+                    var r = hands.detectForVideo(new BitmapImageBuilder(b).build(), t).landmarks();
+                    if (r.isEmpty()) hand = null;
+                    else {
+                      float[] a = new float[8];
+                      int[] ids = {4, 8, 0, 9};
+                      for (int i = 0; i < 4; i++) {
+                        a[i * 2] = r.get(0).get(ids[i]).x() * iw;
+                        a[i * 2 + 1] = r.get(0).get(ids[i]).y() * ih;
+                      }
+                      hand = a;
+                    }
+                  } finally {
+                    busy.set(false);
+                  }
+                });
+              } catch (Exception e) {
+                busy.set(false);
               }
-              GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, b, 0);
-              return tid;
+            }
+
+            public void onDrawFrame(GL10 g) {
+              GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+              if (session == null) return;
+              try {
+                session.setCameraTextureName(camTex);
+                session.setDisplayGeometry(getWindowManager().getDefaultDisplay().getRotation(), w / 2, h);
+                Frame f = session.update();
+                Camera cam = f.getCamera();
+                ndc.position(0);
+                camUv.position(0);
+                f.transformCoordinates2d(Coordinates2d.OPENGL_NORMALIZED_DEVICE_COORDINATES, ndc, Coordinates2d.TEXTURE_NORMALIZED, camUv);
+                ndc.position(0);
+                camUv.position(0);
+                track(f);
+
+                float[] cursor = null, a = hand;
+                boolean now = false;
+                if (a != null) {
+                  FloatBuffer out = buf(new float[8]);
+                  f.transformCoordinates2d(Coordinates2d.IMAGE_PIXELS, buf(a), Coordinates2d.VIEW, out);
+                  float[] q = new float[8];
+                  for (int i = 0; i < 8; i++) q[i] = out.get(i);
+                  double ratio = Math.hypot(q[0] - q[2], q[1] - q[3]) / Math.hypot(q[4] - q[6], q[5] - q[7]);
+                  now = ratio < (pinch ? .45 : .3);
+                  float tx = (q[0] + q[2]) / 2, ty = (q[1] + q[3]) / 2;
+                  if (smooth == null) smooth = new float[]{tx, ty};
+                  smooth[0] += (tx - smooth[0]) * .5f;
+                  smooth[1] += (ty - smooth[1]) * .5f;
+                  cursor = smooth.clone();
+                }
+
+                if (a == null) smooth = null;
+
+                boolean tracking = cam.getTrackingState() == TrackingState.TRACKING;
+                float[] res = new float[16];
+                if (menuOpen) now = false;
+                if (scanning && session != null) {
+                  int found = session.getAllTrackables(Plane.class).size();
+                  runOnUiThread(() -> { if (scanning) info.setText("لف ببطء. الأسطح المقروءة: " + found); });
+                }
+                boolean click = now && !pinch, move = false, visible = false;
+                pinch = now;
+                if (dragging && !now) {
+                  dragging = false;
+                  if (tracking && dragPose != null) {
+                    if (anchor != null) anchor.detach();
+                    anchor = session.createAnchor(dragPose);
+                  }
+                }
+                if (tracking && anchor != null) {
+                  float[] proj = new float[16], vm = new float[16], model = new float[16], mv = new float[16];
+                  cam.getProjectionMatrix(proj, 0, .05f, 50);
+                  cam.getViewMatrix(vm, 0);
+                  Pose shownAt = anchor.getPose();
+                  if (dragging && cursor != null) {
+                    float[] vp = new float[16], inv = new float[16], far = new float[4];
+                    Matrix.multiplyMM(vp, 0, proj, 0, vm, 0);
+                    Matrix.invertM(inv, 0, vp, 0);
+                    Matrix.multiplyMV(far, 0, inv, 0, new float[]{cursor[0] / (w / 2) * 2 - 1, 1 - cursor[1] / h * 2, 1, 1}, 0);
+                    Pose eyeAt = cam.getPose();
+                    float dx = far[0] / far[3] - eyeAt.tx(), dy = far[1] / far[3] - eyeAt.ty(), dz = far[2] / far[3] - eyeAt.tz();
+                    float len = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
+                    double face = Math.atan2(-dx, -dz); // turn the window toward the viewer
+                    dragPose = new Pose(new float[]{eyeAt.tx() + dx / len * dragDist, eyeAt.ty() + dy / len * dragDist, eyeAt.tz() + dz / len * dragDist},
+                        new float[]{0, (float) Math.sin(face / 2), 0, (float) Math.cos(face / 2)});
+                    for (HitResult hr : f.hitTest(cursor[0], cursor[1])) {
+                      if (!(hr.getTrackable() instanceof Plane)) continue;
+                      Plane surface = (Plane) hr.getTrackable();
+                      Pose on = hr.getHitPose();
+                      if (!surface.isPoseInPolygon(on)) continue;
+                      float lift = surface.getType() == Plane.Type.HORIZONTAL_UPWARD_FACING ? .25f : 0;
+                      float bx = eyeAt.tx() - on.tx(), bz = eyeAt.tz() - on.tz();
+                      float bl = Math.max(.01f, (float) Math.sqrt(bx * bx + bz * bz));
+                      double turn = Math.atan2(bx, bz);
+                      dragPose = new Pose(new float[]{on.tx() + bx / bl * .05f, on.ty() + lift, on.tz() + bz / bl * .05f},
+                          new float[]{0, (float) Math.sin(turn / 2), 0, (float) Math.cos(turn / 2)});
+                      break;
+                    }
+                    shownAt = dragPose;
+                  }
+                  shownAt.toMatrix(model, 0);
+                  Matrix.scaleM(model, 0, scale, scale, 1);
+                  Matrix.multiplyMM(mv, 0, vm, 0, model, 0);
+                  Matrix.multiplyMM(res, 0, proj, 0, mv, 0);
+                  visible = true;
+                }
+                if (touching) {
+                  float[] at = visible && cursor != null ? onWindow(res, cursor) : null;
+                  if (!now || at == null) {
+                    touching = false;
+                    touch(at == null ? 3 : 1, at == null ? 0 : at[0], at == null ? 0 : at[1]);
+                  } else touch(2, at[0], at[1]);
+                }
+                if (click && visible) {
+                  float[] screen = new float[8], out = new float[4];
+                  boolean front = true;
+                  for (int i = 0; i < 4; i++) {
+                    Matrix.multiplyMV(out, 0, res, 0, new float[]{quad.get(i * 2), quad.get(i * 2 + 1), 0, 1}, 0);
+                    if (out[3] <= 0) front = false;
+                    screen[i * 2] = (out[0] / out[3] + 1) / 2 * (w / 2);
+                    screen[i * 2 + 1] = (1 - out[1] / out[3]) / 2 * h;
+                  }
+                  android.graphics.Matrix toUi = new android.graphics.Matrix();
+                  float[] hit = cursor.clone();
+                  if (front && toUi.setPolyToPoly(screen, 0, new float[]{0, 320, 512, 320, 0, 0, 512, 0}, 0, 4)) {
+                    toUi.mapPoints(hit);
+                    if (page == 6 && hit[0] >= 0 && hit[0] <= 512 && hit[1] > 66 && hit[1] <= 320) {
+                      touching = true;
+                      touch(0, hit[0], hit[1]);
+                    } else move = !tap(hit[0], hit[1]);
+                  }
+                  boolean away = !front;
+                  if (front) {
+                    float minX = Math.min(screen[0], screen[4]), maxX = Math.max(screen[2], screen[6]);
+                    away = maxX < 0 || minX > w / 2;
+                  }
+                  if (away) move = true;
+                  else if (move) {
+                    move = false;
+                    Pose at = anchor.getPose(), me = cam.getPose();
+                    dragDist = (float) Math.sqrt(Math.pow(at.tx() - me.tx(), 2) + Math.pow(at.ty() - me.ty(), 2) + Math.pow(at.tz() - me.tz(), 2));
+                    dragPose = at;
+                    dragging = true;
+                  }
+                } else if (click) move = true;
+                if (tracking && (anchor == null || move)) {
+                  Pose pose = cam.getDisplayOrientedPose();
+                  float[] z = pose.getZAxis();
+                  double yaw = Math.atan2(z[0], z[2]);
+                  float[] pos = {pose.tx() - z[0] * 1.2f, pose.ty() - z[1] * 1.2f, pose.tz() - z[2] * 1.2f};
+                  if (anchor != null) anchor.detach();
+                  anchor = session.createAnchor(new Pose(pos, new float[]{0, (float) Math.sin(yaw / 2), 0, (float) Math.cos(yaw / 2)}));
+                  visible = false;
+                }
+
+                float[] id = new float[16];
+                Matrix.setIdentityM(id, 0);
+                GLES20.glEnable(GLES20.GL_BLEND);
+                GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+                webTex.updateTexImage();
+                webTex.getTransformMatrix(st);
+                paintUi();
+                for (int eye = 0; eye < 2; eye++) {
+                  GLES20.glViewport(eye * w / 2, 0, w / 2, h);
+                  if (night) draw(winProg, GLES20.GL_TEXTURE_2D, skyTex, ndc, winUv, id);
+                  else draw(camProg, 36197, camTex, ndc, camUv, id);
+                  if (visible) draw(winProg, GLES20.GL_TEXTURE_2D, winTex, quad, winUv, res);
+                  if (visible && page == 6) drawWeb(res);
+                  if (cursor != null) {
+                    int s = now ? 14 : 26;
+                    GLES20.glEnable(GLES20.GL_SCISSOR_TEST);
+                    GLES20.glScissor(eye * w / 2 + Math.max(0, Math.min(w / 2 - s, (int) cursor[0] - s / 2)), h - (int) cursor[1] - s / 2, s, s);
+                    GLES20.glClearColor(.95f, .71f, .27f, 1);
+                    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+                    GLES20.glClearColor(0, 0, 0, 1);
+                    GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
+                  }
+                }
+              } catch (Exception e) {
+                android.util.Log.e("shaheen", "frame", e);
+              }
             }
           }
           EOF
-
       - name: Build
         run: gradle assembleDebug --no-daemon
-
       - name: Publish APK
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp app/build/outputs/apk/debug/app-debug.apk ShaheenVR.apk
-          TAG="v$GITHUB_RUN_NUMBER"
-          gh release create "$TAG" ShaheenVR.apk \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Shaheen VR OS $TAG" \
-            --notes "إصدار نظام Shaheen VR OS الجديد" \
-            || gh release upload "$TAG" ShaheenVR.apk --repo "$GITHUB_REPOSITORY" --clobber
+          gh release create v$GITHUB_RUN_NUMBER ShaheenVR.apk --repo $GITHUB_REPOSITORY --title "Shaheen VR $GITHUB_RUN_NUMBER"
