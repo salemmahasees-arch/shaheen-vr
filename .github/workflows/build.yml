@@ -1227,6 +1227,7 @@ jobs:
           import android.widget.Toast;
           import com.google.ar.core.*;
           import com.google.ar.core.Camera;
+          import android.graphics.ImageFormat;
           import android.opengl.Matrix;
           import com.google.mediapipe.framework.image.BitmapImageBuilder;
           import com.google.mediapipe.tasks.components.containers.NormalizedLandmark;
