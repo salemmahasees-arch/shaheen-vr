@@ -1867,12 +1867,23 @@ jobs:
           p=open(A+'Pong.java').read()
           assert p.count("touches(me, .15f)")==2
           open(A+'Pong.java','w').write(p.replace("touches(me, .15f)","touches(me, .2f)"))
-          PYEND
-      - name: Build
-        run: gradle assembleDebug --no-daemon
-      - name: Publish APK
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          cp app/build/outputs/apk/debug/app-debug.apk ShaheenVR.apk
-          gh release create v$GITHUB_RUN_NUMBER ShaheenVR.apk --repo $GITHUB_REPOSITORY --title "Shaheen VR $GITHUB_RUN_NUMBER"
+
+          # ---- faster hand: less GPU load, less smoothing, more reach ----
+          s=open(A+'PongActivity.java').read()
+          cut("    view.setEGLConfigChooser((egl, d) -> {", "    view.setRenderer(this);", """    view.setEGLConfigChooser(8, 8, 8, 8, 16, 0);
+              android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+              int longSide = Math.max(dm.widthPixels, dm.heightPixels), shortSide = Math.min(dm.widthPixels, dm.heightPixels);
+              view.getHolder().setFixedSize(1280, 1280 * shortSide / longSide);
+          """)
+          rep("""      try { hands = load(com.google.mediapipe.tasks.core.Delegate.GPU); }
+                catch (Exception e) { hands = load(com.google.mediapipe.tasks.core.Delegate.CPU); }""",
+          """      hands = load(com.google.mediapipe.tasks.core.Delegate.CPU); // leaves the GPU free for drawing""")
+          rep("ms - lastTrack < 30 ||","ms - lastTrack < 15 ||")
+          rep("(d - depth) * .25f;","(d - depth) * .5f;")
+          rep("q[0] * 1.5f, HEAD_Y + (q[1] - HEAD_Y) * 1.2f","q[0] * 2.4f, HEAD_Y + (q[1] - HEAD_Y) * 1.6f")
+          rep("float cut = 1.5f + 12f * move;","float cut = 4f + 30f * move;")
+          rep("Math.min(.08f, age)","Math.min(.12f, age + .03f)")
+          rep("Math.exp(-dt * 40)","Math.exp(-dt * 70)")
+          rep("session = new Session(this);","""session = new Session(this);
+                  List<CameraConfig> fast = session.getSupportedCameraConfigs(new CameraConfigFilter(session)
+                     
