@@ -21,6 +21,44 @@ jobs:
             curl -fL -A shaheen-vr -o app/src/main/assets/$n.jpg "https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Tonemapped%20JPG/$n.jpg" || true
             [ -s app/src/main/assets/$n.jpg ] || cp app/src/main/assets/hand.task app/src/main/assets/$n.jpg
           done
+          python3 - <<'PY'
+          import math, struct, zlib
+          def png(path, w, h, fn):
+              raw = bytearray()
+              for y in range(h):
+                  raw.append(0)
+                  for x in range(w):
+                      r, g, b = fn(x / w, y / h)
+                      raw += bytes((max(0, min(255, int(r))), max(0, min(255, int(g))), max(0, min(255, int(b)))))
+              def chunk(tag, data):
+                  return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xffffffff)
+              ihdr = struct.pack("!IIBBBBB", w, h, 8, 2, 0, 0, 0)
+              data = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b"")
+              open(path, "wb").write(data)
+
+          def arena(u, v):
+              # غرفة تنس 360: سقف مضيء، جدران رمادية زرقاء، أرضية صالة رياضية
+              if v < 0.22:
+                  glow = 1.0 if (abs((u * 6) % 1 - 0.5) < 0.18 and 0.06 < v < 0.16) else 0.0
+                  return (36 + glow * 190, 44 + glow * 200, 58 + glow * 210)
+              if v > 0.72:
+                  tile = 18 if ((int(u * 32) + int(v * 32)) % 2 == 0) else 0
+                  return (32 + tile, 76 + tile, 58 + tile)
+              stripe = 14 if (0.47 < v < 0.53) else 0
+              return (48 + stripe, 58 + stripe, 76 + stripe)
+
+          def table_tex(u, v):
+              border = (u < 0.035 or u > 0.965 or v < 0.035 or v > 0.965)
+              center = (abs(u - 0.5) < 0.012)
+              net_line = (abs(v - 0.5) < 0.01)
+              if border or center or net_line:
+                  return (242, 246, 252)
+              grain = int(6 * math.sin(u * 90) * math.cos(v * 90))
+              return (18 + grain, 78 + grain, 168 + grain)
+
+          png("app/src/main/assets/tennis_room.png", 512, 256, arena)
+          png("app/src/main/assets/table_top.png", 512, 512, table_tex)
+          PY
           cat > settings.gradle <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
@@ -69,7 +107,7 @@ jobs:
           package com.shaheen.vr;
 
           import android.app.Activity;
-          import android.graphics.*; import android.opengl.Matrix; import com.google.ar.core.Camera; import android.graphics.ImageFormat;
+          import android.graphics.*; import android.opengl.Matrix; import com.google.ar.core.Camera;
           import android.media.Image;
           import android.opengl.*;
           import android.os.Bundle;
@@ -100,22 +138,101 @@ jobs:
             final FloatBuffer ndc = buf(-1,-1, 1,-1, -1,1, 1,1), camUv = buf(new float[8]);
             final FloatBuffer quad = buf(-.4f,-.25f, .4f,-.25f, -.4f,.25f, .4f,.25f), winUv = buf(0,1, 1,1, 0,0, 1,0);
 
-            // --- زيادة كود البينغ بونغ الكامل (طاولة + شبكة + مضربك + روبوت + كرة + نقاط) ---
+            // --- غرفة وطاولة ومضرب وكرة وخصم افتراضي للبينغ بونغ ---
             boolean pingPong;
-            int ppProg;
+            int ppLitProg, ppTexProg, tableTexId, roomTexId;
+            FloatBuffer sphereV, sphereN, discV, discN, unitCubeV, unitCubeN, tableQuadV, tableQuadUv;
+            int sphereCount, discCount;
             float ppBallX = 0f, ppBallY = -0.22f, ppBallZ = -1.45f;
-            float ppVx = 0.45f, ppVy = 0.9f, ppVz = -2.35f;
+            float ppVx = 0.38f, ppVy = 0.95f, ppVz = -2.25f;
             float ppAiX = 0f, ppPaddleX = 0f;
             int ppScoreMe, ppScoreAi;
             long ppLastMs;
 
+            void initPingPongMeshes() {
+              if (ppLitProg != 0) return;
+              ppLitProg = program(
+                  "attribute vec3 p;attribute vec3 n;uniform mat4 mvp;uniform mat4 mdl;varying vec3 wn;varying vec3 wp;"
+                  + "void main(){vec4 w=mdl*vec4(p,1.0);wp=w.xyz;wn=normalize(mat3(mdl)*n);gl_Position=mvp*vec4(p,1.0);}",
+                  "precision mediump float;uniform vec4 col;varying vec3 wn;varying vec3 wp;"
+                  + "void main(){vec3 L=normalize(vec3(0.4,1.0,0.6));float d=max(0.28,dot(normalize(wn),L));"
+                  + "vec3 V=normalize(-wp);vec3 H=normalize(L+V);float s=pow(max(dot(normalize(wn),H),0.0),32.0)*0.35;"
+                  + "gl_FragColor=vec4(col.rgb*d+vec3(s),col.a);}"
+              );
+              ppTexProg = program(
+                  "attribute vec3 p;attribute vec2 t;uniform mat4 mvp;varying vec2 v;void main(){v=t;gl_Position=mvp*vec4(p,1.0);}",
+                  "precision mediump float;uniform sampler2D s;varying vec2 v;void main(){gl_FragColor=texture2D(s,v);}"
+              );
+              tableTexId = photo("table_top.png");
+              roomTexId = photo("tennis_room.png");
+
+              // كرة كروية حقيقية
+              int stacks = 14, slices = 20;
+              java.util.ArrayList<Float> sv = new java.util.ArrayList<>(), sn = new java.util.ArrayList<>();
+              for (int i = 0; i < stacks; i++) {
+                double t0 = Math.PI * i / stacks - Math.PI / 2, t1 = Math.PI * (i + 1) / stacks - Math.PI / 2;
+                for (int j = 0; j < slices; j++) {
+                  double p0 = 2 * Math.PI * j / slices, p1 = 2 * Math.PI * (j + 1) / slices;
+                  float[][] pts = {
+                      {(float)(Math.cos(t0)*Math.cos(p0)), (float)Math.sin(t0), (float)(Math.cos(t0)*Math.sin(p0))},
+                      {(float)(Math.cos(t1)*Math.cos(p0)), (float)Math.sin(t1), (float)(Math.cos(t1)*Math.sin(p0))},
+                      {(float)(Math.cos(t1)*Math.cos(p1)), (float)Math.sin(t1), (float)(Math.cos(t1)*Math.sin(p1))},
+                      {(float)(Math.cos(t0)*Math.cos(p0)), (float)Math.sin(t0), (float)(Math.cos(t0)*Math.sin(p0))},
+                      {(float)(Math.cos(t1)*Math.cos(p1)), (float)Math.sin(t1), (float)(Math.cos(t1)*Math.sin(p1))},
+                      {(float)(Math.cos(t0)*Math.sin(p1)), (float)Math.sin(t0), (float)(Math.cos(t0)*Math.cos(p1))}
+                  };
+                  for (float[] q : pts) { sv.add(q[0]); sv.add(q[1]); sv.add(q[2]); sn.add(q[0]); sn.add(q[1]); sn.add(q[2]); }
+                }
+              }
+              sphereCount = sv.size() / 3;
+              sphereV = toBuf(sv); sphereN = toBuf(sn);
+
+              // قرص مضرب دائري
+              int segs = 24;
+              java.util.ArrayList<Float> dv = new java.util.ArrayList<>(), dn = new java.util.ArrayList<>();
+              for (int i = 0; i < segs; i++) {
+                double a0 = 2 * Math.PI * i / segs, a1 = 2 * Math.PI * (i + 1) / segs;
+                float x0 = (float)Math.cos(a0), y0 = (float)Math.sin(a0), x1 = (float)Math.cos(a1), y1 = (float)Math.sin(a1);
+                dv.add(0f); dv.add(0f); dv.add(0.02f); dn.add(0f); dn.add(0f); dn.add(1f);
+                dv.add(x0); dv.add(y0); dv.add(0.02f); dn.add(0f); dn.add(0f); dn.add(1f);
+                dv.add(x1); dv.add(y1); dv.add(0.02f); dn.add(0f); dn.add(0f); dn.add(1f);
+              }
+              discCount = dv.size() / 3;
+              discV = toBuf(dv); discN = toBuf(dn);
+
+              // مكعب قياسي 6 وجوه كاملة
+              float[] cv = {
+                  -0.5f,-0.5f,0.5f, 0.5f,-0.5f,0.5f, 0.5f,0.5f,0.5f, -0.5f,-0.5f,0.5f, 0.5f,0.5f,0.5f, -0.5f,0.5f,0.5f,
+                  0.5f,-0.5f,-0.5f, -0.5f,-0.5f,-0.5f, -0.5f,0.5f,-0.5f, 0.5f,-0.5f,-0.5f, -0.5f,0.5f,-0.5f, 0.5f,0.5f,-0.5f,
+                  -0.5f,0.5f,0.5f, 0.5f,0.5f,0.5f, 0.5f,0.5f,-0.5f, -0.5f,0.5f,0.5f, 0.5f,0.5f,-0.5f, -0.5f,0.5f,-0.5f,
+                  -0.5f,-0.5f,-0.5f, 0.5f,-0.5f,-0.5f, 0.5f,-0.5f,0.5f, -0.5f,-0.5f,-0.5f, 0.5f,-0.5f,0.5f, -0.5f,-0.5f,0.5f,
+                  -0.5f,-0.5f,-0.5f, -0.5f,-0.5f,0.5f, -0.5f,0.5f,0.5f, -0.5f,-0.5f,-0.5f, -0.5f,0.5f,0.5f, -0.5f,0.5f,-0.5f,
+                  0.5f,-0.5f,0.5f, 0.5f,-0.5f,-0.5f, 0.5f,0.5f,-0.5f, 0.5f,-0.5f,0.5f, 0.5f,0.5f,-0.5f, 0.5f,0.5f,0.5f
+              };
+              float[] cn = {
+                  0,0,1, 0,0,1, 0,0,1, 0,0,1, 0,0,1, 0,0,1,
+                  0,0,-1, 0,0,-1, 0,0,-1, 0,0,-1, 0,0,-1, 0,0,-1,
+                  0,1,0, 0,1,0, 0,1,0, 0,1,0, 0,1,0, 0,1,0,
+                  0,-1,0, 0,-1,0, 0,-1,0, 0,-1,0, 0,-1,0, 0,-1,0,
+                  -1,0,0, -1,0,0, -1,0,0, -1,0,0, -1,0,0, -1,0,0,
+                  1,0,0, 1,0,0, 1,0,0, 1,0,0, 1,0,0, 1,0,0
+              };
+              unitCubeV = buf(cv); unitCubeN = buf(cn);
+              tableQuadV = buf(-0.78f,-0.36f,-0.32f, 0.78f,-0.36f,-0.32f, -0.78f,-0.36f,-2.58f, 0.78f,-0.36f,-2.58f);
+              tableQuadUv = buf(0,1, 1,1, 0,0, 1,0);
+            }
+
+            static FloatBuffer toBuf(java.util.ArrayList<Float> list) {
+              float[] a = new float[list.size()];
+              for (int i = 0; i < a.length; i++) a[i] = list.get(i);
+              return buf(a);
+            }
+
             void resetPingPongBall(boolean serveToPlayer) {
-              ppBallX = 0f;
-              ppBallY = -0.22f;
-              ppBallZ = -1.45f;
-              ppVx = (serveToPlayer ? 0.42f : -0.42f);
-              ppVy = 1.1f;
-              ppVz = serveToPlayer ? 2.25f : -2.25f;
+              ppBallX = 0f; ppBallY = -0.22f; ppBallZ = -1.45f;
+              ppVx = serveToPlayer ? 0.36f : -0.36f;
+              ppVy = 1.05f;
+              ppVz = serveToPlayer ? 2.2f : -2.2f;
             }
 
             void stepPingPong(float paddleX) {
@@ -123,84 +240,48 @@ jobs:
               long now = android.os.SystemClock.uptimeMillis();
               float dt = ppLastMs == 0 ? 0.016f : Math.min(0.05f, (now - ppLastMs) / 1000f);
               ppLastMs = now;
-
-              // حركة مضرب الروبوت نحو الكرة بسرعة محدودة ليكون اللعب ممتعاً وعادلاً
-              float aiTarget = Math.max(-0.66f, Math.min(0.66f, ppBallX));
-              ppAiX += (aiTarget - ppAiX) * Math.min(1f, dt * 4.2f);
-
-              // فيزياء الكرة
-              ppVy -= 7.8f * dt;
-              ppBallX += ppVx * dt;
-              ppBallY += ppVy * dt;
-              ppBallZ += ppVz * dt;
-
-              // حدود الطاولة: X في [-0.76, 0.76] ، Z في [-2.55, -0.35] ، سطح الطاولة عند Y = -0.35
-              float tableY = -0.35f;
-              if (ppBallY <= tableY + 0.03f && ppVy < 0f
-                  && Math.abs(ppBallX) <= 0.80f && ppBallZ <= -0.32f && ppBallZ >= -2.58f) {
-                ppBallY = tableY + 0.03f;
-                ppVy = Math.max(1.35f, Math.abs(ppVy) * 0.86f);
+              float aiTarget = Math.max(-0.65f, Math.min(0.65f, ppBallX));
+              ppAiX += (aiTarget - ppAiX) * Math.min(1f, dt * 4.4f);
+              ppVy -= 7.6f * dt;
+              ppBallX += ppVx * dt; ppBallY += ppVy * dt; ppBallZ += ppVz * dt;
+              if (ppBallY <= -0.32f && ppVy < 0f && Math.abs(ppBallX) <= 0.8f && ppBallZ <= -0.3f && ppBallZ >= -2.6f) {
+                ppBallY = -0.32f; ppVy = Math.max(1.3f, Math.abs(ppVy) * 0.86f);
               }
-
-              // اصطدام بمضرب اللاعب (قريب منك عند Z = -0.42)
-              if (Math.abs(ppBallZ - (-0.42f)) < 0.16f && Math.abs(ppBallY - (-0.23f)) < 0.22f
-                  && Math.abs(ppBallX - paddleX) < 0.25f && ppVz > 0f) {
-                ppVz = -Math.min(4.2f, Math.abs(ppVz) * 1.06f);
-                ppVx = (ppBallX - paddleX) * 5.2f;
-                ppVy = Math.max(1.45f, 1.35f);
+              if (Math.abs(ppBallZ - (-0.42f)) < 0.16f && Math.abs(ppBallY - (-0.23f)) < 0.24f && Math.abs(ppBallX - paddleX) < 0.26f && ppVz > 0f) {
+                ppVz = -Math.min(4.1f, Math.abs(ppVz) * 1.06f);
+                ppVx = (ppBallX - paddleX) * 5.0f; ppVy = 1.45f;
               }
-
-              // اصطدام بمضرب الروبوت (عند الطرف البعيد Z = -2.48)
-              if (Math.abs(ppBallZ - (-2.48f)) < 0.16f && Math.abs(ppBallY - (-0.23f)) < 0.22f
-                  && Math.abs(ppBallX - ppAiX) < 0.25f && ppVz < 0f) {
-                ppVz = Math.min(4.0f, Math.abs(ppVz) * 1.05f);
-                ppVx = (ppBallX - ppAiX) * 4.4f + ((float) Math.random() - 0.5f) * 0.5f;
-                ppVy = Math.max(1.45f, 1.3f);
+              if (Math.abs(ppBallZ - (-2.48f)) < 0.16f && Math.abs(ppBallY - (-0.23f)) < 0.24f && Math.abs(ppBallX - ppAiX) < 0.26f && ppVz < 0f) {
+                ppVz = Math.min(3.9f, Math.abs(ppVz) * 1.05f);
+                ppVx = (ppBallX - ppAiX) * 4.3f + ((float) Math.random() - 0.5f) * 0.45f; ppVy = 1.45f;
               }
-
-              // احتساب النقاط وإعادة الإرسال
-              if (ppBallZ > 0.25f || ppBallY < -1.35f) {
-                ppScoreAi++;
-                resetPingPongBall(false);
-              } else if (ppBallZ < -3.05f) {
-                ppScoreMe++;
-                resetPingPongBall(true);
-              }
+              if (ppBallZ > 0.25f || ppBallY < -1.35f) { ppScoreAi++; resetPingPongBall(false); }
+              else if (ppBallZ < -3.05f) { ppScoreMe++; resetPingPongBall(true); }
             }
 
-            void drawBox(float[] vp, float cx, float cy, float cz, float sx, float sy, float sz, float r, float g, float b, float a) {
-              float[] model = new float[16], m = new float[16];
-              Matrix.setIdentityM(model, 0);
-              Matrix.translateM(model, 0, cx, cy, cz);
-              Matrix.scaleM(model, 0, sx, sy, sz);
-              Matrix.multiplyMM(m, 0, vp, 0, model, 0);
-              GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(ppProg, "m"), 1, false, m, 0);
-              GLES20.glUniform4f(GLES20.glGetUniformLocation(ppProg, "col"), r, g, b, a);
-              FloatBuffer box = buf(
-                  -0.5f, -0.5f,  0.5f,
-                   0.5f, -0.5f,  0.5f,
-                  -0.5f,  0.5f,  0.5f,
-                   0.5f,  0.5f,  0.5f,
-                  -0.5f, -0.5f, -0.5f,
-                   0.5f, -0.5f, -0.5f,
-                  -0.5f,  0.5f, -0.5f,
-                   0.5f,  0.5f, -0.5f
-              );
-              GLES20.glVertexAttribPointer(0, 3, GLES20.GL_FLOAT, false, 0, box);
+            void drawLit(float[] vp, FloatBuffer v, FloatBuffer n, int count, int mode,
+                         float tx, float ty, float tz, float sx, float sy, float sz,
+                         float r, float g, float b, float a) {
+              float[] mdl = new float[16], mvp = new float[16];
+              Matrix.setIdentityM(mdl, 0);
+              Matrix.translateM(mdl, 0, tx, ty, tz);
+              Matrix.scaleM(mdl, 0, sx, sy, sz);
+              Matrix.multiplyMM(mvp, 0, vp, 0, mdl, 0);
+              GLES20.glUseProgram(ppLitProg);
+              GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(ppLitProg, "mvp"), 1, false, mvp, 0);
+              GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(ppLitProg, "mdl"), 1, false, mdl, 0);
+              GLES20.glUniform4f(GLES20.glGetUniformLocation(ppLitProg, "col"), r, g, b, a);
+              GLES20.glVertexAttribPointer(0, 3, GLES20.GL_FLOAT, false, 0, v);
+              GLES20.glVertexAttribPointer(1, 3, GLES20.GL_FLOAT, false, 0, n);
               GLES20.glEnableVertexAttribArray(0);
-              GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 8);
+              GLES20.glEnableVertexAttribArray(1);
+              GLES20.glDrawArrays(mode, 0, count);
+              GLES20.glDisableVertexAttribArray(1);
             }
 
             void drawPingPong(Camera cam, float[] cursor) {
               if (!pingPong) return;
-              if (ppProg == 0) {
-                ppProg = program(
-                    "attribute vec3 p;uniform mat4 m;void main(){gl_Position=m*vec4(p,1.0);}",
-                    "precision mediump float;uniform vec4 col;void main(){gl_FragColor=col;}"
-                );
-              }
-
-              // حساب موقع مضرب اللاعب من حركة اليد
+              initPingPongMeshes();
               float targetPaddleX = ppPaddleX;
               if (cursor != null && w > 0) {
                 float nx = (cursor[0] / (w / 2f)) * 2f - 1f;
@@ -209,7 +290,6 @@ jobs:
                 targetPaddleX = ppBallX * 0.65f;
               }
               ppPaddleX += (targetPaddleX - ppPaddleX) * 0.35f;
-
               stepPingPong(ppPaddleX);
 
               float[] proj = new float[16], vm = new float[16], vp = new float[16];
@@ -217,25 +297,57 @@ jobs:
               cam.getViewMatrix(vm, 0);
               Matrix.multiplyMM(vp, 0, proj, 0, vm, 0);
 
-              GLES20.glUseProgram(ppProg);
+              // غرفة التنس 360 خلف كل شيء
+              float[] inv = new float[16], vm0 = vm.clone(), vp0 = new float[16];
+              vm0[12] = 0; vm0[13] = 0; vm0[14] = 0;
+              Matrix.multiplyMM(vp0, 0, proj, 0, vm0, 0);
+              Matrix.invertM(inv, 0, vp0, 0);
+              GLES20.glUseProgram(sceneProg);
+              GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, roomTexId);
+              GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(sceneProg, "inv"), 1, false, inv, 0);
+              GLES20.glDisableVertexAttribArray(1);
+              GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, ndc);
+              GLES20.glEnableVertexAttribArray(0);
+              GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+
+              // سطح الطاولة المخطط + أرجل الطاولة
+              GLES20.glUseProgram(ppTexProg);
+              GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tableTexId);
+              GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(ppTexProg, "mvp"), 1, false, vp, 0);
+              GLES20.glVertexAttribPointer(0, 3, GLES20.GL_FLOAT, false, 0, tableQuadV);
+              GLES20.glVertexAttribPointer(1, 2, GLES20.GL_FLOAT, false, 0, tableQuadUv);
+              GLES20.glEnableVertexAttribArray(0); GLES20.glEnableVertexAttribArray(1);
+              GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
               GLES20.glDisableVertexAttribArray(1);
 
-              // أرضية غرفة افتراضية خفيفة تحت الطاولة
-              drawBox(vp, 0f, -1.15f, -1.6f, 6.0f, 0.04f, 6.0f, 0.08f, 0.11f, 0.18f, 0.85f);
-              // الطاولة الزرقاء
-              drawBox(vp, 0f, -0.37f, -1.45f, 1.56f, 0.04f, 2.26f, 0.05f, 0.35f, 0.85f, 0.95f);
-              // خط المنتصف الأبيض
-              drawBox(vp, 0f, -0.345f, -1.45f, 0.03f, 0.01f, 2.22f, 0.95f, 0.95f, 0.98f, 0.9f);
-              // الشبكة
-              drawBox(vp, 0f, -0.27f, -1.45f, 1.66f, 0.16f, 0.025f, 0.92f, 0.96f, 1.0f, 0.72f);
-              // مضرب الروبوت (أحمر)
-              drawBox(vp, ppAiX, -0.23f, -2.48f, 0.28f, 0.18f, 0.04f, 0.95f, 0.24f, 0.24f, 0.95f);
-              // مضرب اللاعب (أخضر/سماوي)
-              drawBox(vp, ppPaddleX, -0.23f, -0.42f, 0.30f, 0.19f, 0.045f, 0.15f, 0.92f, 0.65f, 0.95f);
-              // الكرة (برتقالية/بيضاء واضحة)
-              drawBox(vp, ppBallX, ppBallY, ppBallZ, 0.075f, 0.075f, 0.075f, 1.0f, 0.65f, 0.1f, 1.0f);
+              drawLit(vp, unitCubeV, unitCubeN, 36, GLES20.GL_TRIANGLES, 0f, -0.40f, -1.45f, 1.56f, 0.07f, 2.26f, 0.12f, 0.24f, 0.42f, 1f);
+              for (float lx : new float[]{-0.68f, 0.68f})
+                for (float lz : new float[]{-2.35f, -0.55f})
+                  drawLit(vp, unitCubeV, unitCubeN, 36, GLES20.GL_TRIANGLES, lx, -0.82f, lz, 0.07f, 0.8f, 0.07f, 0.22f, 0.24f, 0.28f, 1f);
+
+              // الشبكة وأعمدتها
+              drawLit(vp, unitCubeV, unitCubeN, 36, GLES20.GL_TRIANGLES, 0f, -0.28f, -1.45f, 1.62f, 0.15f, 0.015f, 0.85f, 0.9f, 0.96f, 0.55f);
+              drawLit(vp, unitCubeV, unitCubeN, 36, GLES20.GL_TRIANGLES, 0f, -0.205f, -1.45f, 1.64f, 0.02f, 0.025f, 0.96f, 0.97f, 1f, 1f);
+              for (float nx : new float[]{-0.82f, 0.82f})
+                drawLit(vp, unitCubeV, unitCubeN, 36, GLES20.GL_TRIANGLES, nx, -0.28f, -1.45f, 0.03f, 0.17f, 0.03f, 0.7f, 0.74f, 0.8f, 1f);
+
+              // الخصم الافتراضي خلف الطاولة (جذع + رأس + ذراع)
+              drawLit(vp, unitCubeV, unitCubeN, 36, GLES20.GL_TRIANGLES, ppAiX, -0.45f, -2.95f, 0.52f, 0.72f, 0.26f, 0.22f, 0.34f, 0.55f, 1f);
+              drawLit(vp, sphereV, sphereN, sphereCount, GLES20.GL_TRIANGLES, ppAiX, 0.05f, -2.95f, 0.22f, 0.24f, 0.22f, 0.86f, 0.68f, 0.56f, 1f);
+              drawLit(vp, unitCubeV, unitCubeN, 36, GLES20.GL_TRIANGLES, ppAiX, -0.34f, -2.68f, 0.11f, 0.11f, 0.44f, 0.86f, 0.68f, 0.56f, 1f);
+
+              // مضرب الخصم (قرص أحمر + مقبض)
+              drawLit(vp, discV, discN, discCount, GLES20.GL_TRIANGLES, ppAiX, -0.22f, -2.48f, 0.15f, 0.15f, 0.6f, 0.85f, 0.15f, 0.18f, 1f);
+              drawLit(vp, unitCubeV, unitCubeN, 36, GLES20.GL_TRIANGLES, ppAiX, -0.39f, -2.47f, 0.045f, 0.16f, 0.045f, 0.45f, 0.25f, 0.12f, 1f);
+
+              // مضرب اللاعب (قرص أخضر/أحمر + مقبض)
+              drawLit(vp, discV, discN, discCount, GLES20.GL_TRIANGLES, ppPaddleX, -0.22f, -0.42f, 0.16f, 0.16f, 0.6f, 0.12f, 0.78f, 0.46f, 1f);
+              drawLit(vp, unitCubeV, unitCubeN, 36, GLES20.GL_TRIANGLES, ppPaddleX, -0.40f, -0.41f, 0.045f, 0.17f, 0.045f, 0.45f, 0.25f, 0.12f, 1f);
+
+              // الكرة الكروية الحقيقية
+              drawLit(vp, sphereV, sphereN, sphereCount, GLES20.GL_TRIANGLES, ppBallX, ppBallY, ppBallZ, 0.045f, 0.045f, 0.045f, 1.0f, 0.62f, 0.12f, 1f);
             }
-            // --- نهاية زيادة كود البينغ بونغ الكامل ---
+            // --- نهاية البينغ بونغ ---
 
             static FloatBuffer buf(float... v) {
               FloatBuffer b = ByteBuffer.allocateDirect(v.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
@@ -619,6 +731,18 @@ jobs:
               shown = state;
               Canvas c = new Canvas(ui);
               c.drawColor(0, PorterDuff.Mode.CLEAR);
+              if (pingPong) {
+                glass(c, 8, 6, 504, 62, 24);
+                Paint p = new Paint(1);
+                p.setColor(-1);
+                p.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                p.setTextSize(26);
+                p.setTextAlign(Paint.Align.CENTER);
+                c.drawText("أنت " + ppScoreMe + "  -  " + ppScoreAi + " الروبوت", 256, 44, p);
+                tile(c, "خروج", 16, 12, 118, 56, 22);
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, ui, 0);
+                return;
+              }
               if (page == 0) {
                 dock(c, clock);
                 corners(c, 228);
@@ -631,7 +755,7 @@ jobs:
               p.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
               p.setTextSize(28);
               p.setTextAlign(Paint.Align.CENTER);
-              c.drawText(pingPong ? "بينغ بونغ  " + ppScoreMe + " - " + ppScoreAi : "شاهين VR", 256, 46, p);
+              c.drawText("شاهين VR", 256, 46, p);
               if (page != 0) tile(c, "رجوع", 12, 10, 120, 60, 26);
               if (page == 6) tile(c, portrait ? "أفقي" : "عمودي", 400, 10, 500, 60, 24);
               if (page == 6) tile(c, "للخلف", 126, 10, 176, 60, 18);
@@ -640,7 +764,7 @@ jobs:
                 tile(c, "الساعة", 16, 76, 248, 188, 40);
                 tile(c, "الحاسبة", 264, 76, 496, 188, 40);
                 tile(c, "ساعة إيقاف", 16, 200, 248, 308, 34);
-                tile(c, pingPong ? "إيقاف اللعبة" : "بينغ بونغ", 264, 200, 496, 308, 34);
+                tile(c, "بينغ بونغ", 264, 200, 496, 308, 34);
               } else if (page == 1) {
                 tile(c, clock, 16, 90, 496, 300, 90);
               } else if (page == 2) {
@@ -695,6 +819,10 @@ jobs:
 
             boolean tap(float x, float y) {
               if (x < 0 || x > 512 || y < 0 || y > 320) return true;
+              if (pingPong) {
+                if (x < 124 && y < 64) { pingPong = false; scene = 0; page = 5; }
+                return true;
+              }
               if (page == 0) {
                 if (y > 232) return !(x > 160 && x < 352);
                 if (y < 96 || y > 226 || x < 128) return false;
@@ -703,347 +831,4 @@ jobs:
                 else if (i == 1) browse("https://www.google.com");
                 else if (i == 2) page = 4;
                 else if (i == 3) page = 5;
-                return true;
-              }
-              if (y < 66) {
-                if (x < 124) { page = 0; pingPong = false; scene = 0; runOnUiThread(() -> { if (web != null) web.loadUrl("about:blank"); }); }
-                else if (page == 6 && x > 390) rotate();
-                else if (page == 6 && x < 196) runOnUiThread(() -> { if (web != null && web.canGoBack()) web.goBack(); });
-                else return false;
-                return true;
-              }
-              if (page == 4) {
-                loadApps();
-                if (y > 262) {
-                  if (x < 256) appPage = Math.max(0, appPage - 1);
-                  else if ((appPage + 1) * 8 < apps.size()) appPage++;
-                } else {
-                  int i = appPage * 8 + (y > 170 ? 4 : 0) + Math.max(0, Math.min(3, (int) ((x - 16) / 120)));
-                  if (i < apps.size()) {
-                    String pkg = apps.get(i).activityInfo.packageName;
-                    if (pkg.contains("youtube")) browse("https://m.youtube.com");
-                    else if (pkg.contains("chrome") || pkg.contains("browser")) browse("https://www.google.com");
-                    else runOnUiThread(() -> Toast.makeText(this, "هاد التطبيق لسه ما بيفتح جوا النظارة", Toast.LENGTH_SHORT).show());
-                  }
-                }
-              } else if (page == 5) {
-                boolean right = x > 256, low = y > 194;
-                if (!low) page = right ? 2 : 1;
-                else if (right) {
-                  pingPong = !pingPong;
-                  scene = pingPong ? 1 : 0;
-                  ppLastMs = 0;
-                  if (pingPong) { ppScoreMe = 0; ppScoreAi = 0; resetPingPongBall(false); }
-                } else page = 3;
-              } else if (page == 2 && y > 122) {
-                int i = (int) ((y - 122) / 49) * 4 + Math.min(3, (int) ((x - 16) / 122));
-                if (i >= 0 && i < 16) key(KEYS[i]);
-              } else if (page == 3 && y > 224) {
-                long now = android.os.SystemClock.uptimeMillis();
-                if (x < 256) { watchStart = 0; watchTotal = 0; }
-                else if (watchStart > 0) { watchTotal += now - watchStart; watchStart = 0; }
-                else watchStart = now;
-              }
-              return true;
-            }
-
-            int sceneProg, scene;
-            int[] sceneTex;
-
-            int photo(String name) {
-              int id = texture(GLES20.GL_TEXTURE_2D);
-              try (java.io.InputStream in = getAssets().open(name)) {
-                BitmapFactory.Options o = new BitmapFactory.Options();
-                o.inSampleSize = 2;
-                Bitmap b = BitmapFactory.decodeStream(in, null, o);
-                if (b != null) {
-                  GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, b, 0);
-                  b.recycle();
-                }
-              } catch (Exception e) { android.util.Log.e("shaheen", name, e); }
-              return id;
-            }
-
-            void drawScene(Camera cam) {
-              float[] proj = new float[16], vm = new float[16], vp = new float[16], inv = new float[16];
-              cam.getProjectionMatrix(proj, 0, .05f, 50);
-              cam.getViewMatrix(vm, 0);
-              vm[12] = 0; vm[13] = 0; vm[14] = 0;
-              Matrix.multiplyMM(vp, 0, proj, 0, vm, 0);
-              Matrix.invertM(inv, 0, vp, 0);
-              GLES20.glUseProgram(sceneProg);
-              GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sceneTex[scene - 1]);
-              GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(sceneProg, "inv"), 1, false, inv, 0);
-              GLES20.glDisableVertexAttribArray(1);
-              GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, ndc);
-              GLES20.glEnableVertexAttribArray(0);
-              GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
-            }
-
-            static int program(String vs, String fs) {
-              int p = GLES20.glCreateProgram();
-              String[] src = {vs, fs};
-              for (int i = 0; i < 2; i++) {
-                int s = GLES20.glCreateShader(i == 0 ? GLES20.GL_VERTEX_SHADER : GLES20.GL_FRAGMENT_SHADER);
-                GLES20.glShaderSource(s, src[i]);
-                GLES20.glCompileShader(s);
-                GLES20.glAttachShader(p, s);
-              }
-              GLES20.glBindAttribLocation(p, 0, "p");
-              GLES20.glBindAttribLocation(p, 1, "t");
-              GLES20.glLinkProgram(p);
-              return p;
-            }
-
-            static int texture(int target) {
-              int[] id = new int[1];
-              GLES20.glGenTextures(1, id, 0);
-              GLES20.glBindTexture(target, id[0]);
-              GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
-              GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
-              GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-              return id[0];
-            }
-
-            public void onSurfaceCreated(GL10 g, EGLConfig c) {
-              String vs = "attribute vec4 p;attribute vec2 t;uniform mat4 m;varying vec2 v;void main(){gl_Position=m*p;v=t;}";
-              camProg = program(vs, "#extension GL_OES_EGL_image_external : require\nprecision mediump float;uniform samplerExternalOES s;varying vec2 v;void main(){gl_FragColor=texture2D(s,v);}");
-              winProg = program(vs, "precision mediump float;uniform sampler2D s;varying vec2 v;void main(){gl_FragColor=texture2D(s,v);}");
-              camTex = texture(36197);
-              winTex = texture(GLES20.GL_TEXTURE_2D);
-              createWeb();
-              sceneTex = new int[]{photo("cinema_hall.jpg"), photo("theater_01.jpg")};
-              sceneProg = program("attribute vec2 p;varying vec2 q;void main(){q=p;gl_Position=vec4(p,0.0,1.0);}",
-                  "precision highp float;uniform sampler2D s;uniform mat4 inv;varying vec2 q;void main(){"
-                  + "vec4 w=inv*vec4(q,1.0,1.0);vec3 d=normalize(w.xyz/w.w);"
-                  + "gl_FragColor=texture2D(s,vec2(atan(d.x,-d.z)/6.2831853+0.5,acos(d.y)/3.14159265));}");
-              shown = "";
-            }
-
-            public void onSurfaceChanged(GL10 g, int width, int height) {
-              w = width;
-              h = height;
-            }
-
-            void draw(int prog, int target, int tex, FloatBuffer pos, FloatBuffer uv, float[] m) {
-              GLES20.glUseProgram(prog);
-              GLES20.glBindTexture(target, tex);
-              GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(prog, "m"), 1, false, m, 0);
-              GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, pos);
-              GLES20.glVertexAttribPointer(1, 2, GLES20.GL_FLOAT, false, 0, uv);
-              GLES20.glEnableVertexAttribArray(0);
-              GLES20.glEnableVertexAttribArray(1);
-              GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
-            }
-
-            static byte[] plane(Image.Plane p) {
-              ByteBuffer b = p.getBuffer();
-              byte[] out = new byte[b.remaining()];
-              b.get(out);
-              return out;
-            }
-
-            static Bitmap small(byte[] y, byte[] u, byte[] v, int iw, int ih, int yRow, int cRow, int cStep) {
-              int ow = iw / 2, oh = ih / 2;
-              int[] px = new int[ow * oh];
-              for (int j = 0; j < oh; j++)
-                for (int i = 0; i < ow; i++) {
-                  int c = y[j * 2 * yRow + i * 2] & 255, k = j * cRow + i * cStep;
-                  int d = (u[k] & 255) - 128, e = (v[k] & 255) - 128;
-                  int r = c + ((359 * e) >> 8), g = c - ((88 * d + 183 * e) >> 8), bl = c + ((454 * d) >> 8);
-                  px[j * ow + i] = 0xff000000 | (Math.max(0, Math.min(255, r)) << 16)
-                      | (Math.max(0, Math.min(255, g)) << 8) | Math.max(0, Math.min(255, bl));
-                }
-              return Bitmap.createBitmap(px, ow, oh, Bitmap.Config.ARGB_8888);
-            }
-
-            float[] smooth;
-            long lastTrack;
-
-            void track(Frame f) {
-              long t = android.os.SystemClock.uptimeMillis();
-              if (hands == null || t - lastTrack < 50 || !busy.compareAndSet(false, true)) return;
-              lastTrack = t;
-              try (Image im = f.acquireCameraImage()) {
-                Image.Plane[] pl = im.getPlanes();
-                byte[] y = plane(pl[0]), u = plane(pl[1]), v = plane(pl[2]);
-                int yRow = pl[0].getRowStride(), cRow = pl[1].getRowStride(), cStep = pl[1].getPixelStride();
-                int iw = im.getWidth(), ih = im.getHeight();
-                worker.execute(() -> {
-                  try {
-                    Bitmap b = small(y, u, v, iw, ih, yRow, cRow, cStep);
-                    var r = hands.detectForVideo(new BitmapImageBuilder(b).build(), t).landmarks();
-                    if (r.isEmpty()) hand = null;
-                    else {
-                      float[] a = new float[8];
-                      int[] ids = {4, 8, 0, 9};
-                      for (int i = 0; i < 4; i++) {
-                        a[i * 2] = r.get(0).get(ids[i]).x() * iw;
-                        a[i * 2 + 1] = r.get(0).get(ids[i]).y() * ih;
-                      }
-                      hand = a;
-                    }
-                  } finally {
-                    busy.set(false);
-                  }
-                });
-              } catch (Exception e) {
-                busy.set(false);
-              }
-            }
-
-            public void onDrawFrame(GL10 g) {
-              GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
-              if (session == null) return;
-              try {
-                session.setCameraTextureName(camTex);
-                session.setDisplayGeometry(getWindowManager().getDefaultDisplay().getRotation(), w / 2, h);
-                Frame f = session.update();
-                Camera cam = f.getCamera();
-                ndc.position(0);
-                camUv.position(0);
-                f.transformCoordinates2d(Coordinates2d.OPENGL_NORMALIZED_DEVICE_COORDINATES, ndc, Coordinates2d.TEXTURE_NORMALIZED, camUv);
-                ndc.position(0);
-                camUv.position(0);
-                track(f);
-
-                float[] cursor = null, a = hand;
-                boolean now = false;
-                if (a != null) {
-                  FloatBuffer out = buf(new float[8]);
-                  f.transformCoordinates2d(Coordinates2d.IMAGE_PIXELS, buf(a), Coordinates2d.VIEW, out);
-                  float[] q = new float[8];
-                  for (int i = 0; i < 8; i++) q[i] = out.get(i);
-                  double ratio = Math.hypot(q[0] - q[2], q[1] - q[3]) / Math.hypot(q[4] - q[6], q[5] - q[7]);
-                  now = ratio < (pinch ? .55 : .38);
-                  float tx = (q[0] + q[2]) / 2, ty = (q[1] + q[3]) / 2;
-                  if (smooth == null) smooth = new float[]{tx, ty};
-                  smooth[0] += (tx - smooth[0]) * .5f;
-                  smooth[1] += (ty - smooth[1]) * .5f;
-                  cursor = smooth.clone();
-                }
-
-                if (a == null) smooth = null;
-
-                boolean tracking = cam.getTrackingState() == TrackingState.TRACKING;
-                float[] res = new float[16];
-                if (menuOpen) now = false;
-                if (scanning && session != null) {
-                  int found = session.getAllTrackables(Plane.class).size();
-                  runOnUiThread(() -> { if (scanning) info.setText("لف ببطء. الأسطح المقروءة: " + found); });
-                }
-                boolean click = now && !pinch, move = false, visible = false;
-                pinch = now;
-                if (dragging && !now) {
-                  dragging = false;
-                  if (tracking && dragPose != null) {
-                    if (anchor != null) anchor.detach();
-                    anchor = session.createAnchor(dragPose);
-                  }
-                }
-                if (tracking && anchor != null) {
-                  float[] proj = new float[16], vm = new float[16], model = new float[16], mv = new float[16];
-                  cam.getProjectionMatrix(proj, 0, .05f, 50);
-                  cam.getViewMatrix(vm, 0);
-                  Pose shownAt = anchor.getPose();
-                  if (dragging && cursor != null) {
-                    float[] vp = new float[16], inv = new float[16], far = new float[4];
-                    Matrix.multiplyMM(vp, 0, proj, 0, vm, 0);
-                    Matrix.invertM(inv, 0, vp, 0);
-                    Matrix.multiplyMV(far, 0, inv, 0, new float[]{cursor[0] / (w / 2) * 2 - 1, 1 - cursor[1] / h * 2, 1, 1}, 0);
-                    Pose eyeAt = cam.getPose();
-                    float dx = far[0] / far[3] - eyeAt.tx(), dy = far[1] / far[3] - eyeAt.ty(), dz = far[2] / far[3] - eyeAt.tz();
-                    float len = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
-                    double face = Math.atan2(-dx, -dz);
-                    dragPose = new Pose(new float[]{eyeAt.tx() + dx / len * dragDist, eyeAt.ty() + dy / len * dragDist, eyeAt.tz() + dz / len * dragDist},
-                        new float[]{0, (float) Math.sin(face / 2), 0, (float) Math.cos(face / 2)});
-                    for (HitResult hr : f.hitTest(cursor[0], cursor[1])) {
-                      if (!(hr.getTrackable() instanceof Plane)) continue;
-                      Plane surface = (Plane) hr.getTrackable();
-                      Pose on = hr.getHitPose();
-                      if (!surface.isPoseInPolygon(on)) continue;
-                      float lift = surface.getType() == Plane.Type.HORIZONTAL_UPWARD_FACING ? .25f : 0;
-                      float bx = eyeAt.tx() - on.tx(), bz = eyeAt.tz() - on.tz();
-                      float bl = Math.max(.01f, (float) Math.sqrt(bx * bx + bz * bz));
-                      double turn = Math.atan2(bx, bz);
-                      dragPose = new Pose(new float[]{on.tx() + bx / bl * .05f, on.ty() + lift, on.tz() + bz / bl * .05f},
-                          new float[]{0, (float) Math.sin(turn / 2), 0, (float) Math.cos(turn / 2)});
-                      break;
-                    }
-                    shownAt = dragPose;
-                  }
-                  shownAt.toMatrix(model, 0);
-                  Matrix.scaleM(model, 0, scale, scale, 1);
-                  Matrix.multiplyMM(mv, 0, vm, 0, model, 0);
-                  Matrix.multiplyMM(res, 0, proj, 0, mv, 0);
-                  visible = true;
-                }
-                if (touching) {
-                  float[] at = visible && cursor != null ? onWindow(res, cursor) : null;
-                  if (!now || at == null) {
-                    touching = false;
-                    touch(at == null ? 3 : 1, at == null ? 0 : (at[0] - left()) / (right() - left()) * 512,
-                        at == null ? 0 : 66 + (at[1] - 66) / (bottom() - 66) * 254);
-                  } else touch(2, (at[0] - left()) / (right() - left()) * 512, 66 + (at[1] - 66) / (bottom() - 66) * 254);
-                }
-                if (resizing) {
-                  if (!now || cursor == null || !visible) resizing = false;
-                  else scale = Math.max(.4f, Math.min(3.5f, startScale * reach(res, cursor) / startDist));
-                }
-                if (click && visible) {
-                  float[] screen = new float[8], out = new float[4];
-                  boolean front = true;
-                  for (int i = 0; i < 4; i++) {
-                    Matrix.multiplyMV(out, 0, res, 0, new float[]{quad.get(i * 2), quad.get(i * 2 + 1), 0, 1}, 0);
-                    if (out[3] <= 0) front = false;
-                    screen[i * 2] = (out[0] / out[3] + 1) / 2 * (w / 2);
-                    screen[i * 2 + 1] = (1 - out[1] / out[3]) / 2 * h;
-                  }
-                  android.graphics.Matrix toUi = new android.graphics.Matrix();
-                  float[] hit = cursor.clone();
-                  if (front && toUi.setPolyToPoly(screen, 0, new float[]{0, 320, 512, 320, 0, 0, 512, 0}, 0, 4)) {
-                    toUi.mapPoints(hit);
-                    float end = bottom();
-                    boolean side = page == 6 ? hit[0] < left() + 30 || hit[0] > right() - 30 : hit[0] < 30 || hit[0] > 482;
-                    if (side && hit[1] > end - 40 && hit[1] < end + 30 && hit[0] > left() - 30 && hit[0] < right() + 30) {
-                      resizing = true;
-                      startScale = scale;
-                      startDist = reach(res, cursor);
-                    } else if (page == 6 && hit[0] >= left() && hit[0] <= right() && hit[1] > 66 && hit[1] <= end) {
-                      touching = true;
-                      touch(0, (hit[0] - left()) / (right() - left()) * 512, 66 + (hit[1] - 66) / (end - 66) * 254);
-                    } else move = !tap(hit[0], hit[1]);
-                  }
-                  boolean away = !front;
-                  if (front) {
-                    float minX = Math.min(screen[0], screen[4]), maxX = Math.max(screen[2], screen[6]);
-                    away = maxX < 0 || minX > w / 2;
-                  }
-                  if (away) move = true;
-                  else if (move) {
-                    move = false;
-                    Pose at = anchor.getPose(), me = cam.getPose();
-                    dragDist = (float) Math.sqrt(Math.pow(at.tx() - me.tx(), 2) + Math.pow(at.ty() - me.ty(), 2) + Math.pow(at.tz() - me.tz(), 2));
-                    dragPose = at;
-                    dragging = true;
-                  }
-                } else if (click) move = true;
-                if (tracking && (anchor == null || move)) {
-                  Pose pose = cam.getDisplayOrientedPose();
-                  float[] z = pose.getZAxis();
-                  double yaw = Math.atan2(z[0], z[2]);
-                  float[] pos = {pose.tx() - z[0] * 1.2f, pose.ty() - z[1] * 1.2f, pose.tz() - z[2] * 1.2f};
-                  if (anchor != null) anchor.detach();
-                  anchor = session.createAnchor(new Pose(pos, new float[]{0, (float) Math.sin(yaw / 2), 0, (float) Math.cos(yaw / 2)}));
-                  visible = false;
-                }
-
-                float[] id = new float[16];
-                Matrix.setIdentityM(id, 0);
-                GLES20.glEnable(GLES20.GL_BLEND);
-                GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA);
-                webTex.updateTexImage();
-                webTex.getTransformMatrix(st);
-                paintUi();
-                for (int eye = 0; eye < 2; eye++) {
-                  GLES20.glViewport(eye * w / 2
+                return true
