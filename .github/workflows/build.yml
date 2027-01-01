@@ -96,7 +96,7 @@ jobs:
             final FloatBuffer ndc = buf(-1,-1, 1,-1, -1,1, 1,1), camUv = buf(new float[8]);
             final FloatBuffer quad = buf(-.4f,-.25f, .4f,-.25f, -.4f,.25f, .4f,.25f), winUv = buf(0,1, 1,1, 0,0, 1,0);
 
-            // --- زيادة كود البينغ بونغ ---
+            // --- زيادة كود البينغ بونغ وحركة اليد ---
             boolean pingPong;
             float ppBallX, ppBallY = 0.25f, ppBallZ = -1.4f, ppVx = 0.4f, ppVy = 0.6f, ppVz = -2.2f;
             int ppScoreMe, ppScoreAi;
@@ -111,47 +111,4 @@ jobs:
               ppBallX += ppVx * dt;
               ppBallY += ppVy * dt;
               ppBallZ += ppVz * dt;
-              if (ppBallY <= 0f && Math.abs(ppBallX) <= 0.76f && ppBallZ <= -0.4f && ppBallZ >= -2.4f && ppVy < 0f) {
-                ppBallY = 0f;
-                ppVy = Math.abs(ppVy) * 0.88f;
-              }
-              if (ppBallY < -1.2f || Math.abs(ppBallZ) > 4.5f) {
-                if (ppVz < 0) ppScoreMe++; else ppScoreAi++;
-                ppBallX = 0f; ppBallY = 0.35f; ppBallZ = -1.3f;
-                ppVx = 0.4f; ppVy = 0.5f; ppVz = -2.1f;
-              }
-            }
-
-            void drawPingPong(Camera cam) {
-              if (!pingPong) return;
-              stepPingPong();
-              if (flatProg == 0)
-                flatProg = program("attribute vec2 p;uniform mat4 m;void main(){gl_Position=m*vec4(p.x,0.0,p.y,1.0);}",
-                    "precision mediump float;void main(){gl_FragColor=vec4(0.0,0.15,0.5,0.5);}");
-              float[] proj = new float[16], vm = new float[16], vp = new float[16], model = new float[16], m = new float[16];
-              cam.getProjectionMatrix(proj, 0, .05f, 50);
-              cam.getViewMatrix(vm, 0);
-              Matrix.multiplyMM(vp, 0, proj, 0, vm, 0);
-              Matrix.setIdentityM(model, 0);
-              Matrix.translateM(model, 0, 0f, -0.35f, -1.4f);
-              Matrix.multiplyMM(m, 0, vp, 0, model, 0);
-              GLES20.glUseProgram(flatProg);
-              GLES20.glDisableVertexAttribArray(1);
-              GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(flatProg, "m"), 1, false, m, 0);
-              FloatBuffer table = buf(-0.76f, -1.37f, 0.76f, -1.37f, -0.76f, 1.37f, 0.76f, 1.37f);
-              GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, table);
-              GLES20.glEnableVertexAttribArray(0);
-              GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
-            }
-            // --- نهاية زيادة كود البينغ بونغ ---
-
-            static FloatBuffer buf(float... v) {
-              FloatBuffer b = ByteBuffer.allocateDirect(v.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
-              b.put(v).position(0);
-              return b;
-            }
-
-            @Override protected void onCreate(Bundle s) {
-              super.onCreate(s);
-              view = new GLSurfaceView(this);
-              view.setEGLContextClientVersion
+              if (ppBallY <= 0f && Math.abs(ppBallX) <= 0.76f &&
