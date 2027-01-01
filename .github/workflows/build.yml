@@ -1,4 +1,4 @@
-Name: Build Shaheen VR
+name: Build Shaheen VR
 on: [push, workflow_dispatch]
 permissions:
   contents: write
@@ -38,77 +38,3 @@ jobs:
             implementation 'dev.rikka.shizuku:api:13.1.5'
             implementation 'dev.rikka.shizuku:provider:13.1.5'
             implementation 'com.google.mediapipe:tasks-vision:0.10.14'
-          }
-          EOF
-          cat > app/src/main/AndroidManifest.xml <<'EOF'
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-            <uses-permission android:name="android.permission.CAMERA"/>
-            <uses-permission android:name="android.permission.INTERNET"/>
-            <queries><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent></queries>
-            <uses-feature android:name="android.hardware.camera.ar" android:required="true"/>
-            <application android:label="شاهين VR" android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
-              <meta-data android:name="com.google.ar.core" android:value="required"/>
-              <provider android:name="rikka.shizuku.ShizukuProvider" android:authorities="com.shaheen.vr.shizuku"
-                  android:multiprocess="false" android:enabled="true" android:exported="true"
-                  android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"/>
-              <activity android:name=".Main" android:exported="true" android:screenOrientation="landscape"
-                  android:configChanges="orientation|screenSize|keyboardHidden">
-                <intent-filter>
-                  <action android:name="android.intent.action.MAIN"/>
-                  <category android:name="android.intent.category.LAUNCHER"/>
-                </intent-filter>
-              </activity>
-            </application>
-          </manifest>
-          EOF
-          cat > app/src/main/java/com/shaheen/vr/Main.java <<'EOF'
-          package com.shaheen.vr;
-
-          import android.app.Activity;
-          import android.graphics.*; import android.opengl.Matrix; import com.google.ar.core.Camera; import android.graphics.ImageFormat;
-          import android.media.Image;
-          import android.opengl.*;
-          import android.os.Bundle;
-          import android.view.View;
-          import android.widget.Toast;
-          import com.google.ar.core.*;
-          import com.google.mediapipe.framework.image.BitmapImageBuilder;
-          import com.google.mediapipe.tasks.core.BaseOptions;
-          import com.google.mediapipe.tasks.vision.core.RunningMode;
-          import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker;
-          import java.io.ByteArrayOutputStream;
-          import java.nio.*;
-          import java.util.concurrent.*;
-          import java.util.concurrent.atomic.AtomicBoolean;
-          import javax.microedition.khronos.egl.EGLConfig;
-          import javax.microedition.khronos.opengles.GL10;
-
-          public class Main extends Activity implements GLSurfaceView.Renderer {
-            GLSurfaceView view;
-            Session session;
-            Anchor anchor;
-            HandLandmarker hands;
-            final ExecutorService worker = Executors.newSingleThreadExecutor();
-            final AtomicBoolean busy = new AtomicBoolean();
-            volatile float[] hand;
-            boolean pinch, install = true;
-            int w, h, camTex, winTex, camProg, winProg;
-            final FloatBuffer ndc = buf(-1,-1, 1,-1, -1,1, 1,1), camUv = buf(new float[8]);
-            final FloatBuffer quad = buf(-.4f,-.25f, .4f,-.25f, -.4f,.25f, .4f,.25f), winUv = buf(0,1, 1,1, 0,0, 1,0);
-
-            // --- زيادة كود البينغ بونغ وحركة اليد ---
-            boolean pingPong;
-            float ppBallX, ppBallY = 0.25f, ppBallZ = -1.4f, ppVx = 0.4f, ppVy = 0.6f, ppVz = -2.2f;
-            int ppScoreMe, ppScoreAi;
-            long ppLastMs;
-
-            void stepPingPong() {
-              if (!pingPong) return;
-              long now = android.os.SystemClock.uptimeMillis();
-              float dt = ppLastMs == 0 ? 0.016f : Math.min(0.05f, (now - ppLastMs) / 1000f);
-              ppLastMs = now;
-              ppVy -= 9.81f * dt;
-              ppBallX += ppVx * dt;
-              ppBallY += ppVy * dt;
-              ppBallZ += ppVz * dt;
-              if (ppBallY <= 0f && Math.abs(ppBallX) <= 0.76f &&
