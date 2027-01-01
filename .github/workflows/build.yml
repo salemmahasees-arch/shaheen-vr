@@ -12,1878 +12,450 @@ jobs:
         with: { gradle-version: '8.7' }
       - name: Write project
         run: |
-          mkdir -p app/src/main/java/com/shaheen/vr app/src/main/assets
-          curl -fL -o app/src/main/assets/hand.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
-          for n in cinema_hall theater_01 crossfit_gym; do
-            curl -fL -A shaheen-vr -o app/src/main/assets/$n.jpg "https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Tonemapped%20JPG/$n.jpg"
-          done
-          cat > settings.gradle <<'EOF'
-          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
-          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
-          include ':app'
-          EOF
-          echo "android.useAndroidX=true" > gradle.properties
-          cat > app/build.gradle <<'EOF'
-          plugins { id 'com.android.application' version '8.5.2' }
-          android {
-            namespace 'com.shaheen.vr'
-            compileSdk 34
-            defaultConfig { applicationId 'com.shaheen.vr'; minSdk 24; targetSdk 34; versionCode 1; versionName '0.1'
-              ndk { abiFilters 'arm64-v8a' } }
-            androidResources { noCompress 'task' }
-            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
-          }
-          dependencies {
-            implementation 'com.google.ar:core:1.45.0'
-            implementation 'dev.rikka.shizuku:api:13.1.5'
-            implementation 'dev.rikka.shizuku:provider:13.1.5'
-            implementation 'com.google.mediapipe:tasks-vision:0.10.14'
-          }
-          EOF
-          cat > app/src/main/AndroidManifest.xml <<'EOF'
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-            <uses-permission android:name="android.permission.CAMERA"/>
-            <uses-permission android:name="android.permission.INTERNET"/>
-            <queries><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent></queries>
-            <uses-feature android:name="android.hardware.camera.ar" android:required="true"/>
-            <application android:label="شاهين VR" android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
-              <meta-data android:name="com.google.ar.core" android:value="required"/>
-              <provider android:name="rikka.shizuku.ShizukuProvider" android:authorities="com.shaheen.vr.shizuku"
-                  android:multiprocess="false" android:enabled="true" android:exported="true"
-                  android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"/>
-              <activity android:name=".Main" android:exported="true" android:screenOrientation="landscape"
-                  android:configChanges="orientation|screenSize|keyboardHidden">
-                <intent-filter>
-                  <action android:name="android.intent.action.MAIN"/>
-                  <category android:name="android.intent.category.LAUNCHER"/>
-                </intent-filter>
-              </activity>
-            </application>
-          </manifest>
-          EOF
-          cat > app/src/main/java/com/shaheen/vr/Main.java <<'EOF'
-          package com.shaheen.vr;
-
-          import android.app.Activity;
-          import android.graphics.*; import android.opengl.Matrix; import com.google.ar.core.Camera; import android.graphics.ImageFormat;
-          import android.media.Image;
-          import android.opengl.*;
-          import android.os.Bundle;
-          import android.view.View;
-          import android.widget.Toast;
-          import com.google.ar.core.*;
-          import com.google.mediapipe.framework.image.BitmapImageBuilder;
-          import com.google.mediapipe.tasks.core.BaseOptions;
-          import com.google.mediapipe.tasks.vision.core.RunningMode;
-          import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker;
-          import java.io.ByteArrayOutputStream;
-          import java.nio.*;
-          import java.util.concurrent.*;
-          import java.util.concurrent.atomic.AtomicBoolean;
-          import javax.microedition.khronos.egl.EGLConfig;
-          import javax.microedition.khronos.opengles.GL10;
-
-          public class Main extends Activity implements GLSurfaceView.Renderer {
-            GLSurfaceView view;
-            Session session;
-            Anchor anchor;
-            HandLandmarker hands;
-            final ExecutorService worker = Executors.newSingleThreadExecutor();
-            final AtomicBoolean busy = new AtomicBoolean();
-            volatile float[] hand;
-            boolean pinch, install = true;
-            int w, h, camTex, winTex, camProg, winProg;
-            final FloatBuffer ndc = buf(-1,-1, 1,-1, -1,1, 1,1), camUv = buf(new float[8]);
-            final FloatBuffer quad = buf(-.4f,-.25f, .4f,-.25f, -.4f,.25f, .4f,.25f), winUv = buf(0,1, 1,1, 0,0, 1,0);
-
-            static FloatBuffer buf(float... v) {
-              FloatBuffer b = ByteBuffer.allocateDirect(v.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
-              b.put(v).position(0);
-              return b;
-            }
-
-            @Override protected void onCreate(Bundle s) {
-              super.onCreate(s);
-              view = new GLSurfaceView(this);
-              view.setEGLContextClientVersion(2);
-              view.setPreserveEGLContextOnPause(true);
-              view.setRenderer(this);
-              android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-              int longSide = Math.max(dm.widthPixels, dm.heightPixels), shortSide = Math.min(dm.widthPixels, dm.heightPixels);
-              view.getHolder().setFixedSize(1600, 1600 * shortSide / longSide);
-              setContentView(view);
-              buildMenu();
-              getWindow().addFlags(128);
-              getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
-                  | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
-              worker.execute(() -> {
-                try { hands = load(com.google.mediapipe.tasks.core.Delegate.GPU); }
-                catch (Exception e) { hands = load(com.google.mediapipe.tasks.core.Delegate.CPU); }
-              });
-            }
-
-            HandLandmarker load(com.google.mediapipe.tasks.core.Delegate d) {
-              return HandLandmarker.createFromOptions(this, HandLandmarker.HandLandmarkerOptions.builder()
-                  .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand.task").setDelegate(d).build())
-                  .setRunningMode(RunningMode.VIDEO).setNumHands(1).build());
-            }
-
-            @Override protected void onResume() {
-              super.onResume();
-              if (checkSelfPermission(android.Manifest.permission.CAMERA) != 0) {
-                requestPermissions(new String[]{android.Manifest.permission.CAMERA}, 1);
-                return;
-              }
-              try {
-                if (session == null) {
-                  if (ArCoreApk.getInstance().requestInstall(this, install) == ArCoreApk.InstallStatus.INSTALL_REQUESTED) {
-                    install = false;
-                    return;
-                  }
-                  session = new Session(this);
-                  Config c = new Config(session);
-                  c.setUpdateMode(Config.UpdateMode.BLOCKING);
-                  c.setFocusMode(Config.FocusMode.AUTO);
-                  c.setPlaneFindingMode(Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL);
-                  c.setLightEstimationMode(Config.LightEstimationMode.DISABLED);
-                  session.configure(c);
-                }
-                session.resume();
-                view.onResume();
-              } catch (Exception e) {
-                Toast.makeText(this, "ARCore: " + e, Toast.LENGTH_LONG).show();
-              }
-            }
-
-            @Override protected void onPause() {
-              super.onPause();
-              view.onPause();
-              if (session != null) session.pause();
-            }
-
-
-            int page;
-            String shown = "", entry = "0", op = "";
-            double acc;
-            long watchStart, watchTotal;
-            final Bitmap ui = Bitmap.createBitmap(512, 320, Bitmap.Config.ARGB_8888);
-            static final String[] KEYS = {"7","8","9","/","4","5","6","*","1","2","3","-","C","0","=","+"};
-
-            void tile(Canvas c, String label, float l, float t, float r, float b, float size) {
-              Paint p = new Paint(1);
-              p.setColor(label.equals("=") ? 0xff0a84ff : 0x2effffff);
-              float radius = Math.min(r - l, b - t) * .36f;
-              c.drawRoundRect(l, t, r, b, radius, radius, p);
-              p.setColor(-1);
-              p.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-              p.setTextSize(size * .82f);
-              p.setTextAlign(Paint.Align.CENTER);
-              c.drawText(label, (l + r) / 2, (t + b) / 2 - (p.ascent() + p.descent()) / 2, p);
-            }
-
-            void glass(Canvas c, float l, float t, float r, float b, float radius) {
-              Paint p = new Paint(1);
-              p.setShader(new LinearGradient(0, t, 0, b, 0xe63a3a3e, 0xe61c1c1e, Shader.TileMode.CLAMP));
-              c.drawRoundRect(l, t, r, b, radius, radius, p);
-              p.setShader(null);
-              p.setStyle(Paint.Style.STROKE);
-              p.setStrokeWidth(1.5f);
-              p.setColor(0x55ffffff);
-              c.drawRoundRect(l + 1, t + 1, r - 1, b - 1, radius, radius, p);
-            }
-
-            void icon(Canvas c, int kind, float x, float y) {
-              int[][] colors = {{0xffff6961, 0xffd70015}, {0xff64d2ff, 0xff0a6cff}, {0xffffb340, 0xffff6a00}, {0xffa1a1a8, 0xff5a5a60}};
-              Paint p = new Paint(1);
-              p.setShader(new LinearGradient(0, y, 0, y + 70, colors[kind][0], colors[kind][1], Shader.TileMode.CLAMP));
-              c.drawRoundRect(x, y, x + 70, y + 70, 20, 20, p);
-              p.setShader(null);
-              p.setColor(-1);
-              float mx = x + 35, my = y + 35;
-              if (kind == 0) {
-                Path t = new Path();
-                t.moveTo(mx - 11, my - 16); t.lineTo(mx + 17, my); t.lineTo(mx - 11, my + 16); t.close();
-                c.drawPath(t, p);
-              } else if (kind == 1) {
-                p.setStyle(Paint.Style.STROKE);
-                p.setStrokeWidth(3);
-                c.drawCircle(mx, my, 21, p);
-                c.drawOval(mx - 9, my - 21, mx + 9, my + 21, p);
-                c.drawLine(mx - 21, my, mx + 21, my, p);
-              } else if (kind == 2) {
-                for (int i = 0; i < 4; i++) {
-                  float px = mx - 20 + (i % 2) * 23, py = my - 20 + (i / 2) * 23;
-                  c.drawRoundRect(px, py, px + 17, py + 17, 5, 5, p);
-                }
-              } else for (int i = -1; i <= 1; i++) c.drawCircle(mx + i * 17, my, 5.5f, p);
-            }
-
-            String watch() {
-              long ms = watchTotal + (watchStart > 0 ? android.os.SystemClock.uptimeMillis() - watchStart : 0);
-              return String.format(java.util.Locale.US, "%02d:%02d", ms / 60000, ms / 1000 % 60);
-            }
-
-            java.util.List<android.content.pm.ResolveInfo> apps;
-            int appPage;
-            boolean dragging;
-            float dragDist;
-            Pose dragPose;
-            Plane dragPlane;
-
-            void loadApps() {
-              if (apps != null) return;
-              android.content.Intent q = new android.content.Intent(android.content.Intent.ACTION_MAIN)
-                  .addCategory(android.content.Intent.CATEGORY_LAUNCHER);
-              apps = getPackageManager().queryIntentActivities(q, 0);
-              apps.sort((a, b) -> a.loadLabel(getPackageManager()).toString()
-                  .compareToIgnoreCase(b.loadLabel(getPackageManager()).toString()));
-            }
-
-            void open(android.content.Intent i) {
-              runOnUiThread(() -> {
-                try { startActivity(i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)); }
-                catch (Exception e) { Toast.makeText(this, "ما قدرت أفتحه", Toast.LENGTH_SHORT).show(); }
-              });
-            }
-
-            void dock(Canvas c, String clock) {
-              glass(c, 4, 96, 508, 228, 48);
-              Paint p = new Paint(1);
-              p.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-              p.setColor(-1);
-              p.setTextAlign(Paint.Align.CENTER);
-              p.setTextSize(30);
-              c.drawText(clock.substring(0, 5), 62, 158, p);
-              p.setTextSize(18);
-              p.setColor(0xffb8c0c8);
-              int battery = ((android.os.BatteryManager) getSystemService(BATTERY_SERVICE)).getIntProperty(4);
-              c.drawText("البطارية " + battery + "%", 62, 190, p);
-              String[] names = {"YouTube", "المتصفح", "التطبيقات", "المزيد"};
-              p.setTextSize(16);
-              for (int i = 0; i < 4; i++) {
-                float x = 128 + i * 94;
-                icon(c, i, x + 11, 110);
-                p.setColor(-1);
-                c.drawText(names[i], x + 46, 207, p);
-              }
-              p.setColor(0xe6ffffff);
-              c.drawRoundRect(166, 256, 346, 274, 9, 9, p);
-            }
-
-            void appGrid(Canvas c) {
-              loadApps();
-              Paint p = new Paint(1);
-              p.setColor(-1);
-              p.setTextSize(17);
-              p.setTextAlign(Paint.Align.CENTER);
-              for (int i = 0; i < 8 && appPage * 8 + i < apps.size(); i++) {
-                android.content.pm.ResolveInfo r = apps.get(appPage * 8 + i);
-                int x = 16 + (i % 4) * 120, y = 76 + (i / 4) * 94;
-                android.graphics.drawable.Drawable d = r.loadIcon(getPackageManager());
-                d.setBounds(x + 30, y, x + 90, y + 60);
-                d.draw(c);
-                String n = r.loadLabel(getPackageManager()).toString();
-                c.drawText(n.length() > 13 ? n.substring(0, 12) + "…" : n, x + 60, y + 80, p);
-              }
-              tile(c, "السابق", 16, 268, 248, 312, 24);
-              tile(c, "التالي", 264, 268, 496, 312, 24);
-            }
-
-            float scale = 1;
-            boolean touching;
-            long touchStart;
-            int webId;
-            android.graphics.SurfaceTexture webTex;
-            android.webkit.WebView web;
-            android.app.Presentation screen2;
-            android.hardware.display.VirtualDisplay display;
-            final float[] st = new float[16];
-            final FloatBuffer webQuad = buf(-.4f,-.25f, .4f,-.25f, -.4f,.147f, .4f,.147f), webUv = buf(new float[8]);
-
-            // our own hidden screen: a web page drawn into a texture inside the window
-            void createWeb() {
-              webId = texture(36197);
-              webTex = new android.graphics.SurfaceTexture(webId);
-              webTex.setDefaultBufferSize(1280, 636);
-              android.view.Surface surface = new android.view.Surface(webTex);
-              runOnUiThread(() -> {
-                if (display != null) display.release();
-                if (screen2 != null) screen2.dismiss();
-                android.hardware.display.DisplayManager dmg = (android.hardware.display.DisplayManager) getSystemService(DISPLAY_SERVICE);
-                display = dmg.createVirtualDisplay("shaheen", 1280, 636, 240, surface, 2 | 8);
-                screen2 = new android.app.Presentation(this, display.getDisplay());
-                web = new android.webkit.WebView(screen2.getContext());
-                web.getSettings().setJavaScriptEnabled(true);
-                web.getSettings().setDomStorageEnabled(true);
-                web.getSettings().setMediaPlaybackRequiresUserGesture(false);
-                web.setWebViewClient(new android.webkit.WebViewClient());
-                screen2.setContentView(web);
-                screen2.show();
-              });
-            }
-
-            void browse(String url) {
-              page = 6;
-              runOnUiThread(() -> { if (web != null) web.loadUrl(url); });
-            }
-
-            void touch(int action, float x, float y) {
-              long now = android.os.SystemClock.uptimeMillis();
-              if (action == 0) touchStart = now;
-              long begun = touchStart;
-              float px = x / 512 * vw, py = (y - 66) / 254 * vh;
-              runOnUiThread(() -> {
-                if (screen2 == null) return;
-                android.view.MotionEvent ev = android.view.MotionEvent.obtain(begun, now, action, px, py, 0);
-                ev.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
-                screen2.getWindow().getDecorView().dispatchTouchEvent(ev);
-                ev.recycle();
-              });
-            }
-
-            void drawWeb(float[] m) {
-              float[] base = {0, 0, 1, 0, 0, 1, 1, 1}, out = new float[4];
-              for (int i = 0; i < 4; i++) {
-                Matrix.multiplyMV(out, 0, st, 0, new float[]{base[i * 2], base[i * 2 + 1], 0, 1}, 0);
-                webUv.put(i * 2, out[0]);
-                webUv.put(i * 2 + 1, out[1]);
-              }
-              draw(camProg, 36197, webId, webQuad, webUv, m);
-            }
-
-            android.widget.LinearLayout menu;
-            android.widget.TextView info;
-            android.widget.Button startButton, scanButton, linkButton;
-            volatile boolean menuOpen = true, scanning;
-
-            android.widget.Button button(String label, Runnable act) {
-              android.widget.Button b = new android.widget.Button(this);
-              b.setText(label);
-              b.setTextSize(20);
-              b.setOnClickListener(v -> act.run());
-              menu.addView(b, new android.widget.LinearLayout.LayoutParams(700, -2));
-              return b;
-            }
-
-            void buildMenu() {
-              menu = new android.widget.LinearLayout(this);
-              menu.setOrientation(android.widget.LinearLayout.VERTICAL);
-              menu.setGravity(android.view.Gravity.CENTER);
-              info = new android.widget.TextView(this);
-              info.setTextColor(0xffffffff);
-              info.setTextSize(20);
-              info.setGravity(android.view.Gravity.CENTER);
-              info.setText("شاهين VR");
-              menu.addView(info);
-              startButton = button("ابدأ", () -> { menuOpen = false; scanning = false; menu.setVisibility(View.GONE); });
-              scanButton = button("مسح الغرفة", () -> {
-                scanning = true;
-                startButton.setText("خلصت، ابدأ");
-                scanButton.setVisibility(View.GONE);
-                linkButton.setVisibility(View.GONE);
-                menu.setBackgroundColor(0);
-                info.setText("لف بالموبايل ببطء على الأرض والحيطان");
-              });
-              linkButton = button("ربط Shizuku", this::link);
-              menu.setBackgroundColor(0xee0d2233);
-              addContentView(menu, new android.view.ViewGroup.LayoutParams(-1, -1));
-              rikka.shizuku.Shizuku.addRequestPermissionResultListener((code, result) ->
-                  info.setText(result == 0 ? "تم الربط مع Shizuku ✅" : "ما أعطيت الإذن لـ Shizuku"));
-            }
-
-            void link() {
-              try {
-                if (!rikka.shizuku.Shizuku.pingBinder()) info.setText("Shizuku مش شغال. افتحه واضغط Start");
-                else if (rikka.shizuku.Shizuku.checkSelfPermission() == 0) info.setText("تم الربط مع Shizuku ✅");
-                else rikka.shizuku.Shizuku.requestPermission(1);
-              } catch (Exception e) {
-                info.setText("ما قدرت أربط: " + e.getMessage());
-              }
-            }
-
-            void showMenu() {
-              menuOpen = true;
-              scanning = false;
-              startButton.setText("ابدأ");
-              scanButton.setVisibility(View.VISIBLE);
-              linkButton.setVisibility(View.VISIBLE);
-              info.setText("شاهين VR");
-              menu.setBackgroundColor(0xee0d2233);
-              menu.setVisibility(View.VISIBLE);
-            }
-
-            @Override public void onBackPressed() {
-              if (menuOpen) super.onBackPressed();
-              else showMenu();
-            }
-
-            int flatProg;
-
-            void drawSurfaces(Camera cam) {
-              if (flatProg == 0)
-                flatProg = program("attribute vec2 p;uniform mat4 m;void main(){gl_Position=m*vec4(p.x,0.0,p.y,1.0);}",
-                    "precision mediump float;void main(){gl_FragColor=vec4(0.0,0.15,0.5,0.5);}");
-              float[] proj = new float[16], vm = new float[16], vp = new float[16], model = new float[16], m = new float[16];
-              cam.getProjectionMatrix(proj, 0, .05f, 50);
-              cam.getViewMatrix(vm, 0);
-              Matrix.multiplyMM(vp, 0, proj, 0, vm, 0);
-              GLES20.glUseProgram(flatProg);
-              GLES20.glDisableVertexAttribArray(1);
-              for (Plane pl : session.getAllTrackables(Plane.class)) {
-                if (pl.getTrackingState() != TrackingState.TRACKING || pl.getSubsumedBy() != null) continue;
-                pl.getCenterPose().toMatrix(model, 0);
-                Matrix.multiplyMM(m, 0, vp, 0, model, 0);
-                GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(flatProg, "m"), 1, false, m, 0);
-                FloatBuffer src = pl.getPolygon(); // not a direct buffer, OpenGL needs a copy
-                src.rewind();
-                FloatBuffer shape = buf(new float[src.limit()]);
-                shape.put(src);
-                shape.position(0);
-                GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, shape);
-                GLES20.glEnableVertexAttribArray(0);
-                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_FAN, 0, shape.limit() / 2);
-              }
-            }
-
-            boolean portrait, resizing;
-            volatile int vw = 1280, vh = 636;
-            float startScale, startDist;
-
-            // window area used by web pages and apps, in window pixels
-            float left() { return portrait ? 112 : 0; }
-            float right() { return portrait ? 400 : 512; }
-            float bottom() { return page == 6 && portrait ? 578 : page == 0 ? 228 : 320; }
-
-            void rotate() {
-              portrait = !portrait;
-              vw = portrait ? 636 : 1280;
-              vh = portrait ? 1136 : 636;
-              float half = portrait ? .225f : .4f, low = portrait ? -.655f : -.25f;
-              webQuad.put(new float[]{-half, low, half, low, -half, .147f, half, .147f}).position(0);
-              webTex.setDefaultBufferSize(vw, vh);
-              int a = vw, b = vh;
-              runOnUiThread(() -> { if (display != null) display.resize(a, b, 240); });
-            }
-
-            // distance on screen from the middle of the window to the cursor
-            float reach(float[] res, float[] cursor) {
-              float x = (res[12] / res[15] + 1) / 2 * (w / 2), y = (1 - res[13] / res[15]) / 2 * h;
-              return (float) Math.max(20, Math.hypot(cursor[0] - x, cursor[1] - y));
-            }
-
-            void corners(Canvas c, float y) {
-              Paint p = new Paint(1);
-              p.setColor(-1);
-              p.setStrokeWidth(7);
-              p.setStrokeCap(Paint.Cap.ROUND);
-              c.drawLine(10, y - 4, 40, y - 4, p);
-              c.drawLine(10, y - 4, 10, y - 34, p);
-              c.drawLine(502, y - 4, 472, y - 4, p);
-              c.drawLine(502, y - 4, 502, y - 34, p);
-            }
-
-            void paintUi() {
-              String clock = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(new java.util.Date());
-              String state = page + " " + entry + (page == 1 ? clock : "") + (page == 3 ? watch() : "") + scene + appPage + portrait;
-              GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, winTex);
-              if (state.equals(shown)) return;
-              shown = state;
-              Canvas c = new Canvas(ui);
-              c.drawColor(0, PorterDuff.Mode.CLEAR);
-              if (page == 0) {
-                dock(c, clock);
-                corners(c, 228);
-                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, ui, 0);
-                return;
-              }
-              glass(c, 2, 2, 510, 318, 36);
-              Paint p = new Paint(1);
-              p.setColor(-1);
-              p.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-              p.setTextSize(28);
-              p.setTextAlign(Paint.Align.CENTER);
-              c.drawText("شاهين VR", 256, 46, p);
-              if (page != 0) tile(c, "رجوع", 12, 10, 120, 60, 26);
-              if (page == 6) tile(c, portrait ? "أفقي" : "عمودي", 400, 10, 500, 60, 24);
-              if (page == 6) tile(c, "للخلف", 126, 10, 176, 60, 18);
-              if (page == 4) appGrid(c);
-              else if (page == 5) {
-                tile(c, "الساعة", 16, 76, 248, 188, 40);
-                tile(c, "الحاسبة", 264, 76, 496, 188, 40);
-                tile(c, "ساعة إيقاف", 16, 200, 248, 308, 34);
-                tile(c, scene == 0 ? "صالة سينما" : scene == 1 ? "مسرح" : "غرفتي", 264, 200, 496, 308, 34);
-              } else if (page == 1) {
-                tile(c, clock, 16, 90, 496, 300, 90);
-              } else if (page == 2) {
-                tile(c, entry, 16, 68, 496, 116, 34);
-                for (int i = 0; i < 16; i++) {
-                  float x = 16 + (i % 4) * 122, y = 122 + (i / 4) * 49;
-                  tile(c, KEYS[i], x, y, x + 114, y + 44, 30);
-                }
-              } else if (page == 3) {
-                tile(c, watch(), 16, 80, 496, 210, 80);
-                tile(c, watchStart > 0 ? "وقّف" : "ابدأ", 264, 224, 496, 308, 36);
-                tile(c, "صفّر", 16, 224, 248, 308, 36);
-              }
-              if (page != 6) corners(c, 318);
-              GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, ui, 0);
-            }
-
-            // cursor position in window pixels
-            float[] onWindow(float[] res, float[] cursor) {
-              float[] screen = new float[8], out = new float[4];
-              for (int i = 0; i < 4; i++) {
-                Matrix.multiplyMV(out, 0, res, 0, new float[]{quad.get(i * 2), quad.get(i * 2 + 1), 0, 1}, 0);
-                if (out[3] <= 0) return null;
-                screen[i * 2] = (out[0] / out[3] + 1) / 2 * (w / 2);
-                screen[i * 2 + 1] = (1 - out[1] / out[3]) / 2 * h;
-              }
-              android.graphics.Matrix toUi = new android.graphics.Matrix();
-              if (!toUi.setPolyToPoly(screen, 0, new float[]{0, 320, 512, 320, 0, 0, 512, 0}, 0, 4)) return null;
-              float[] hit = cursor.clone();
-              toUi.mapPoints(hit);
-              return hit;
-            }
-
-            void key(String k) {
-              if (k.equals("C")) { entry = "0"; op = ""; acc = 0; return; }
-              if ("0123456789".contains(k)) {
-                if (entry.equals("0")) entry = k;
-                else if (entry.length() < 14) entry += k;
-                return;
-              }
-              double v = Double.parseDouble(entry.isEmpty() ? String.valueOf(acc) : entry);
-              if (!entry.isEmpty()) {
-                if (op.equals("+")) acc += v;
-                else if (op.equals("-")) acc -= v;
-                else if (op.equals("*")) acc *= v;
-                else if (op.equals("/")) acc /= v;
-                else acc = v;
-              }
-              String shownValue = acc == Math.rint(acc) && Math.abs(acc) < 1e14 ? String.valueOf((long) acc) : String.valueOf(acc);
-              if (k.equals("=")) { entry = shownValue; op = ""; }
-              else { op = k; entry = ""; }
-            }
-
-            // returns false when the pinch should move the window
-            boolean tap(float x, float y) {
-              if (x < 0 || x > 512 || y < 0 || y > 320) return true;
-              if (page == 0) {
-                if (y > 232) return !(x > 160 && x < 352);
-                if (y < 96 || y > 226 || x < 128) return false;
-                int i = (int) ((x - 128) / 94);
-                if (i == 0) browse("https://m.youtube.com");
-                else if (i == 1) browse("https://www.google.com");
-                else if (i == 2) page = 4;
-                else if (i == 3) page = 5;
-                return true;
-              }
-              if (y < 66) {
-                if (x < 124) { page = 0; runOnUiThread(() -> { if (web != null) web.loadUrl("about:blank"); }); }
-                else if (page == 6 && x > 390) rotate();
-                else if (page == 6 && x < 196) runOnUiThread(() -> { if (web != null && web.canGoBack()) web.goBack(); });
-                else return false;
-                return true;
-              }
-              if (page == 4) {
-                loadApps();
-                if (y > 262) {
-                  if (x < 256) appPage = Math.max(0, appPage - 1);
-                  else if ((appPage + 1) * 8 < apps.size()) appPage++;
-                } else {
-                  int i = appPage * 8 + (y > 170 ? 4 : 0) + Math.max(0, Math.min(3, (int) ((x - 16) / 120)));
-                  if (i < apps.size()) {
-                    String pkg = apps.get(i).activityInfo.packageName;
-                    if (pkg.contains("youtube")) browse("https://m.youtube.com");
-                    else if (pkg.contains("chrome") || pkg.contains("browser")) browse("https://www.google.com");
-                    else runOnUiThread(() -> Toast.makeText(this, "هاد التطبيق لسه ما بيفتح جوا النظارة", Toast.LENGTH_SHORT).show());
-                  }
-                }
-              } else if (page == 5) {
-                boolean right = x > 256, low = y > 194;
-                if (!low) page = right ? 2 : 1;
-                else if (right) scene = (scene + 1) % 3;
-                else page = 3;
-              } else if (page == 2 && y > 122) {
-                int i = (int) ((y - 122) / 49) * 4 + Math.min(3, (int) ((x - 16) / 122));
-                if (i >= 0 && i < 16) key(KEYS[i]);
-              } else if (page == 3 && y > 224) {
-                long now = android.os.SystemClock.uptimeMillis();
-                if (x < 256) { watchStart = 0; watchTotal = 0; }
-                else if (watchStart > 0) { watchTotal += now - watchStart; watchStart = 0; }
-                else watchStart = now;
-              }
-              return true;
-            }
-
-            int sceneProg, scene;
-            int[] sceneTex;
-
-            int photo(String name) {
-              int id = texture(GLES20.GL_TEXTURE_2D);
-              try (java.io.InputStream in = getAssets().open(name)) {
-                BitmapFactory.Options o = new BitmapFactory.Options();
-                o.inSampleSize = 2;
-                Bitmap b = BitmapFactory.decodeStream(in, null, o);
-                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, b, 0);
-                b.recycle();
-              } catch (Exception e) { android.util.Log.e("shaheen", name, e); }
-              return id;
-            }
-
-            void drawScene(Camera cam) {
-              float[] proj = new float[16], vm = new float[16], vp = new float[16], inv = new float[16];
-              cam.getProjectionMatrix(proj, 0, .05f, 50);
-              cam.getViewMatrix(vm, 0);
-              vm[12] = 0; vm[13] = 0; vm[14] = 0;
-              Matrix.multiplyMM(vp, 0, proj, 0, vm, 0);
-              Matrix.invertM(inv, 0, vp, 0);
-              GLES20.glUseProgram(sceneProg);
-              GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sceneTex[scene - 1]);
-              GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(sceneProg, "inv"), 1, false, inv, 0);
-              GLES20.glDisableVertexAttribArray(1);
-              GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, ndc);
-              GLES20.glEnableVertexAttribArray(0);
-              GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
-            }
-
-            static int program(String vs, String fs) {
-              int p = GLES20.glCreateProgram();
-              String[] src = {vs, fs};
-              for (int i = 0; i < 2; i++) {
-                int s = GLES20.glCreateShader(i == 0 ? GLES20.GL_VERTEX_SHADER : GLES20.GL_FRAGMENT_SHADER);
-                GLES20.glShaderSource(s, src[i]);
-                GLES20.glCompileShader(s);
-                GLES20.glAttachShader(p, s);
-              }
-              GLES20.glBindAttribLocation(p, 0, "p");
-              GLES20.glBindAttribLocation(p, 1, "t");
-              GLES20.glLinkProgram(p);
-              return p;
-            }
-
-            static int texture(int target) {
-              int[] id = new int[1];
-              GLES20.glGenTextures(1, id, 0);
-              GLES20.glBindTexture(target, id[0]);
-              GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
-              GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
-              GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-              return id[0];
-            }
-
-            public void onSurfaceCreated(GL10 g, EGLConfig c) {
-              String vs = "attribute vec4 p;attribute vec2 t;uniform mat4 m;varying vec2 v;void main(){gl_Position=m*p;v=t;}";
-              camProg = program(vs, "#extension GL_OES_EGL_image_external : require\nprecision mediump float;uniform samplerExternalOES s;varying vec2 v;void main(){gl_FragColor=texture2D(s,v);}");
-              winProg = program(vs, "precision mediump float;uniform sampler2D s;varying vec2 v;void main(){gl_FragColor=texture2D(s,v);}");
-              camTex = texture(36197);
-              winTex = texture(GLES20.GL_TEXTURE_2D);
-              createWeb();
-              sceneTex = new int[]{photo("cinema_hall.jpg"), photo("theater_01.jpg")};
-              sceneProg = program("attribute vec2 p;varying vec2 q;void main(){q=p;gl_Position=vec4(p,0.0,1.0);}",
-                  "precision highp float;uniform sampler2D s;uniform mat4 inv;varying vec2 q;void main(){"
-                  + "vec4 w=inv*vec4(q,1.0,1.0);vec3 d=normalize(w.xyz/w.w);"
-                  + "gl_FragColor=texture2D(s,vec2(atan(d.x,-d.z)/6.2831853+0.5,acos(d.y)/3.14159265));}");
-              shown = "";
-            }
-
-            public void onSurfaceChanged(GL10 g, int width, int height) {
-              w = width;
-              h = height;
-            }
-
-            void draw(int prog, int target, int tex, FloatBuffer pos, FloatBuffer uv, float[] m) {
-              GLES20.glUseProgram(prog);
-              GLES20.glBindTexture(target, tex);
-              GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(prog, "m"), 1, false, m, 0);
-              GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, pos);
-              GLES20.glVertexAttribPointer(1, 2, GLES20.GL_FLOAT, false, 0, uv);
-              GLES20.glEnableVertexAttribArray(0);
-              GLES20.glEnableVertexAttribArray(1);
-              GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
-            }
-
-            static byte[] plane(Image.Plane p) {
-              ByteBuffer b = p.getBuffer();
-              byte[] out = new byte[b.remaining()];
-              b.get(out);
-              return out;
-            }
-
-            // half size colour picture straight from the camera planes, no JPEG step
-            static Bitmap small(byte[] y, byte[] u, byte[] v, int iw, int ih, int yRow, int cRow, int cStep) {
-              int ow = iw / 2, oh = ih / 2;
-              int[] px = new int[ow * oh];
-              for (int j = 0; j < oh; j++)
-                for (int i = 0; i < ow; i++) {
-                  int c = y[j * 2 * yRow + i * 2] & 255, k = j * cRow + i * cStep;
-                  int d = (u[k] & 255) - 128, e = (v[k] & 255) - 128;
-                  int r = c + ((359 * e) >> 8), g = c - ((88 * d + 183 * e) >> 8), bl = c + ((454 * d) >> 8);
-                  px[j * ow + i] = 0xff000000 | (Math.max(0, Math.min(255, r)) << 16)
-                      | (Math.max(0, Math.min(255, g)) << 8) | Math.max(0, Math.min(255, bl));
-                }
-              return Bitmap.createBitmap(px, ow, oh, Bitmap.Config.ARGB_8888);
-            }
-
-            float[] smooth;
-
-            long lastTrack;
-
-            void track(Frame f) {
-              long t = android.os.SystemClock.uptimeMillis();
-              if (hands == null || t - lastTrack < 50 || !busy.compareAndSet(false, true)) return;
-              lastTrack = t;
-              try (Image im = f.acquireCameraImage()) {
-                Image.Plane[] pl = im.getPlanes();
-                byte[] y = plane(pl[0]), u = plane(pl[1]), v = plane(pl[2]);
-                int yRow = pl[0].getRowStride(), cRow = pl[1].getRowStride(), cStep = pl[1].getPixelStride();
-                int iw = im.getWidth(), ih = im.getHeight();
-                worker.execute(() -> {
-                  try {
-                    Bitmap b = small(y, u, v, iw, ih, yRow, cRow, cStep);
-                    var r = hands.detectForVideo(new BitmapImageBuilder(b).build(), t).landmarks();
-                    if (r.isEmpty()) hand = null;
-                    else {
-                      float[] a = new float[8];
-                      int[] ids = {4, 8, 0, 9};
-                      for (int i = 0; i < 4; i++) {
-                        a[i * 2] = r.get(0).get(ids[i]).x() * iw;
-                        a[i * 2 + 1] = r.get(0).get(ids[i]).y() * ih;
-                      }
-                      hand = a;
-                    }
-                  } finally {
-                    busy.set(false);
-                  }
-                });
-              } catch (Exception e) {
-                busy.set(false);
-              }
-            }
-
-            public void onDrawFrame(GL10 g) {
-              GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
-              if (session == null) return;
-              try {
-                session.setCameraTextureName(camTex);
-                session.setDisplayGeometry(getWindowManager().getDefaultDisplay().getRotation(), w / 2, h);
-                Frame f = session.update();
-                Camera cam = f.getCamera();
-                ndc.position(0);
-                camUv.position(0);
-                f.transformCoordinates2d(Coordinates2d.OPENGL_NORMALIZED_DEVICE_COORDINATES, ndc, Coordinates2d.TEXTURE_NORMALIZED, camUv);
-                ndc.position(0);
-                camUv.position(0);
-                track(f);
-
-                float[] cursor = null, a = hand;
-                boolean now = false;
-                if (a != null) {
-                  FloatBuffer out = buf(new float[8]);
-                  f.transformCoordinates2d(Coordinates2d.IMAGE_PIXELS, buf(a), Coordinates2d.VIEW, out);
-                  float[] q = new float[8];
-                  for (int i = 0; i < 8; i++) q[i] = out.get(i);
-                  double ratio = Math.hypot(q[0] - q[2], q[1] - q[3]) / Math.hypot(q[4] - q[6], q[5] - q[7]);
-                  now = ratio < (pinch ? .55 : .38);
-                  float tx = (q[0] + q[2]) / 2, ty = (q[1] + q[3]) / 2;
-                  if (smooth == null) smooth = new float[]{tx, ty};
-                  smooth[0] += (tx - smooth[0]) * .5f;
-                  smooth[1] += (ty - smooth[1]) * .5f;
-                  cursor = smooth.clone();
-                }
-
-                if (a == null) smooth = null;
-
-                boolean tracking = cam.getTrackingState() == TrackingState.TRACKING;
-                float[] res = new float[16];
-                if (menuOpen) now = false;
-                if (scanning && session != null) {
-                  int found = session.getAllTrackables(Plane.class).size();
-                  runOnUiThread(() -> { if (scanning) info.setText("لف ببطء. الأسطح المقروءة: " + found); });
-                }
-                boolean click = now && !pinch, move = false, visible = false;
-                pinch = now;
-                if (dragging && !now) {
-                  dragging = false;
-                  if (tracking && dragPose != null) {
-                    if (anchor != null) anchor.detach();
-                    anchor = dragPlane != null ? dragPlane.createAnchor(dragPose) : session.createAnchor(dragPose);
-                  }
-                }
-                if (tracking && anchor != null) {
-                  float[] proj = new float[16], vm = new float[16], model = new float[16], mv = new float[16];
-                  cam.getProjectionMatrix(proj, 0, .05f, 50);
-                  cam.getViewMatrix(vm, 0);
-                  Pose shownAt = anchor.getPose();
-                  if (dragging && cursor != null) {
-                    float[] vp = new float[16], inv = new float[16], far = new float[4];
-                    Matrix.multiplyMM(vp, 0, proj, 0, vm, 0);
-                    Matrix.invertM(inv, 0, vp, 0);
-                    Matrix.multiplyMV(far, 0, inv, 0, new float[]{cursor[0] / (w / 2) * 2 - 1, 1 - cursor[1] / h * 2, 1, 1}, 0);
-                    Pose eyeAt = cam.getPose();
-                    float dx = far[0] / far[3] - eyeAt.tx(), dy = far[1] / far[3] - eyeAt.ty(), dz = far[2] / far[3] - eyeAt.tz();
-                    float len = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
-                    double face = Math.atan2(-dx, -dz); // turn the window toward the viewer
-                    dragPose = new Pose(new float[]{eyeAt.tx() + dx / len * dragDist, eyeAt.ty() + dy / len * dragDist, eyeAt.tz() + dz / len * dragDist},
-                        new float[]{0, (float) Math.sin(face / 2), 0, (float) Math.cos(face / 2)});
-                    for (HitResult hr : f.hitTest(cursor[0], cursor[1])) {
-                      if (!(hr.getTrackable() instanceof Plane)) continue;
-                      Plane surface = (Plane) hr.getTrackable();
-                      Pose on = hr.getHitPose();
-                      if (!surface.isPoseInPolygon(on)) continue;
-                      float lift = surface.getType() == Plane.Type.HORIZONTAL_UPWARD_FACING ? .25f : 0;
-                      float bx = eyeAt.tx() - on.tx(), bz = eyeAt.tz() - on.tz();
-                      float bl = Math.max(.01f, (float) Math.sqrt(bx * bx + bz * bz));
-                      double turn = Math.atan2(bx, bz);
-                      dragPose = new Pose(new float[]{on.tx() + bx / bl * .05f, on.ty() + lift, on.tz() + bz / bl * .05f},
-                          new float[]{0, (float) Math.sin(turn / 2), 0, (float) Math.cos(turn / 2)});
-                      break;
-                    }
-                    shownAt = dragPose;
-                  }
-                  shownAt.toMatrix(model, 0);
-                  Matrix.scaleM(model, 0, scale, scale, 1);
-                  Matrix.multiplyMM(mv, 0, vm, 0, model, 0);
-                  Matrix.multiplyMM(res, 0, proj, 0, mv, 0);
-                  visible = true;
-                }
-                if (touching) {
-                  float[] at = visible && cursor != null ? onWindow(res, cursor) : null;
-                  if (!now || at == null) {
-                    touching = false;
-                    touch(at == null ? 3 : 1, at == null ? 0 : (at[0] - left()) / (right() - left()) * 512,
-                        at == null ? 0 : 66 + (at[1] - 66) / (bottom() - 66) * 254);
-                  } else touch(2, (at[0] - left()) / (right() - left()) * 512, 66 + (at[1] - 66) / (bottom() - 66) * 254);
-                }
-                if (resizing) {
-                  if (!now || cursor == null || !visible) resizing = false;
-                  else scale = Math.max(.4f, Math.min(3.5f, startScale * reach(res, cursor) / startDist));
-                }
-                if (click && visible) {
-                  float[] screen = new float[8], out = new float[4];
-                  boolean front = true;
-                  for (int i = 0; i < 4; i++) {
-                    Matrix.multiplyMV(out, 0, res, 0, new float[]{quad.get(i * 2), quad.get(i * 2 + 1), 0, 1}, 0);
-                    if (out[3] <= 0) front = false;
-                    screen[i * 2] = (out[0] / out[3] + 1) / 2 * (w / 2);
-                    screen[i * 2 + 1] = (1 - out[1] / out[3]) / 2 * h;
-                  }
-                  android.graphics.Matrix toUi = new android.graphics.Matrix();
-                  float[] hit = cursor.clone();
-                  if (front && toUi.setPolyToPoly(screen, 0, new float[]{0, 320, 512, 320, 0, 0, 512, 0}, 0, 4)) {
-                    toUi.mapPoints(hit);
-                    float end = bottom();
-                    boolean side = page == 6 ? hit[0] < left() + 30 || hit[0] > right() - 30 : hit[0] < 30 || hit[0] > 482;
-                    if (side && hit[1] > end - 40 && hit[1] < end + 30 && hit[0] > left() - 30 && hit[0] < right() + 30) {
-                      resizing = true;
-                      startScale = scale;
-                      startDist = reach(res, cursor);
-                    } else if (page == 6 && hit[0] >= left() && hit[0] <= right() && hit[1] > 66 && hit[1] <= end) {
-                      touching = true;
-                      touch(0, (hit[0] - left()) / (right() - left()) * 512, 66 + (hit[1] - 66) / (end - 66) * 254);
-                    } else move = !tap(hit[0], hit[1]);
-                  }
-                  boolean away = !front;
-                  if (front) {
-                    float minX = Math.min(screen[0], screen[4]), maxX = Math.max(screen[2], screen[6]);
-                    away = maxX < 0 || minX > w / 2;
-                  }
-                  if (away) move = true;
-                  else if (move) {
-                    move = false;
-                    Pose at = anchor.getPose(), me = cam.getPose();
-                    dragDist = (float) Math.sqrt(Math.pow(at.tx() - me.tx(), 2) + Math.pow(at.ty() - me.ty(), 2) + Math.pow(at.tz() - me.tz(), 2));
-                    dragPose = at;
-                    dragging = true;
-                  }
-                } else if (click) move = true;
-                if (tracking && (anchor == null || move)) {
-                  Pose pose = cam.getDisplayOrientedPose();
-                  float[] z = pose.getZAxis();
-                  double yaw = Math.atan2(z[0], z[2]);
-                  float[] pos = {pose.tx() - z[0] * 1.2f, pose.ty() - z[1] * 1.2f, pose.tz() - z[2] * 1.2f};
-                  if (anchor != null) anchor.detach();
-                  anchor = session.createAnchor(new Pose(pos, new float[]{0, (float) Math.sin(yaw / 2), 0, (float) Math.cos(yaw / 2)}));
-                  visible = false;
-                }
-
-                float[] id = new float[16];
-                Matrix.setIdentityM(id, 0);
-                GLES20.glEnable(GLES20.GL_BLEND);
-                GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA);
-                webTex.updateTexImage();
-                webTex.getTransformMatrix(st);
-                paintUi();
-                for (int eye = 0; eye < 2; eye++) {
-                  GLES20.glViewport(eye * w / 2, 0, w / 2, h);
-                  if (scene > 0 && !scanning) drawScene(cam);
-                  else draw(camProg, 36197, camTex, ndc, camUv, id);
-                  if ((scanning || dragging) && tracking) drawSurfaces(cam);
-                  if (!scanning && visible) draw(winProg, GLES20.GL_TEXTURE_2D, winTex, quad, winUv, res);
-                  if (!scanning && visible && page == 6) drawWeb(res);
-                  if (cursor != null) {
-                    int s = now ? 14 : 26;
-                    GLES20.glEnable(GLES20.GL_SCISSOR_TEST);
-                    GLES20.glScissor(eye * w / 2 + Math.max(0, Math.min(w / 2 - s, (int) cursor[0] - s / 2)), h - (int) cursor[1] - s / 2, s, s);
-                    GLES20.glClearColor(.95f, .71f, .27f, 1);
-                    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
-                    GLES20.glClearColor(0, 0, 0, 1);
-                    GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
-                  }
-                }
-              } catch (Exception e) {
-                android.util.Log.e("shaheen", "frame", e);
-              }
-            }
-          }
-          EOF
-      - name: Patch apps and walls
+          base64 -d <<'DATA' | gunzip > all.sh
+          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
+          vW908fwhPR9WCqou/T+lZzU6C0QBAA==
+          DATA
+          bash -e all.sh
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python3 - <<'EOF'
-          path = 'app/src/main/java/com/shaheen/vr/Main.java'
-          s = open(path, encoding='utf-8').read()
-
-          def rep(old, new):
-              global s
-              assert s.count(old) == 1, 'anchor not found: ' + old
-              s = s.replace(old, new)
-
-          def cut(start, end, new):
-              global s
-              assert s.count(start) == 1, 'anchor not found: ' + start
-              a = s.index(start)
-              b = s.index(end, a) + len(end)
-              s = s[:a] + new + s[b:]
-
-          # ---------- apps through Shizuku ----------
-          rep('float scale = 1;', r'''float scale = 1, lastScale = 1;
-          volatile String appPkg;
-          float downX, downY;
-          final ExecutorService shell = Executors.newSingleThreadExecutor();
-
-          boolean shizukuOk() {
-            try { return rikka.shizuku.Shizuku.pingBinder() && rikka.shizuku.Shizuku.checkSelfPermission() == 0; }
-            catch (Exception e) { return false; }
-          }
-
-          String sh(String cmd) {
-            try {
-              java.lang.reflect.Method m = rikka.shizuku.Shizuku.class.getDeclaredMethod("newProcess", String[].class, String[].class, String.class);
-              m.setAccessible(true);
-              Process p = (Process) m.invoke(null, new String[]{"sh", "-c", cmd + " 2>&1"}, null, null);
-              java.io.InputStream in = p.getInputStream();
-              ByteArrayOutputStream out = new ByteArrayOutputStream();
-              byte[] buf = new byte[1024];
-              for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
-              p.waitFor();
-              return out.toString();
-            } catch (Exception e) { return "Error: " + e; }
-          }
-
-          void launch(android.content.pm.ActivityInfo a) {
-            if (display == null || a.packageName.equals(getPackageName())) return;
-            int id = display.getDisplay().getDisplayId();
-            String old = appPkg;
-            appPkg = a.packageName;
-            page = 6;
-            runOnUiThread(() -> { if (screen2 != null) screen2.hide(); });
-            shell.execute(() -> {
-              if (old != null) sh("am force-stop " + old);
-              sh("am force-stop " + a.packageName);
-              String out = sh("am start --display " + id + " -f 0x18000000 -n '" + a.packageName + "/" + a.name + "'");
-              if (out.contains("Error") || out.contains("Exception"))
-                runOnUiThread(() -> { appPkg = null; screen2.show(); web.loadData(android.net.Uri.encode(out), "text/plain; charset=utf-8", null); });
-            });
-          }
-
-          void closeApp() {
-            String old = appPkg;
-            if (old == null) return;
-            appPkg = null;
-            shell.execute(() -> sh("am force-stop " + old));
-            runOnUiThread(() -> { if (screen2 != null) screen2.show(); });
-          }
-
-          // push the window out of any detected surface it would sink into
-          Pose collide(Pose p, Pose eye) {
-            return p;
-          }''')
-
-          rep('screen2.show();\n', 'screen2.show();\n      appPkg = null;\n')
-          rep('runOnUiThread(() -> { if (web != null) web.loadUrl(url); });',
-              'closeApp();\n    runOnUiThread(() -> { if (web != null) web.loadUrl(url); });')
-          rep('float px = x / 512 * vw, py = (y - 66) / 254 * vh;', r'''float px = x / 512 * vw, py = (y - 66) / 254 * vh;
-              if (appPkg != null) {
-                if (action == 0) { downX = px; downY = py; }
-                else if (action == 1 && display != null) {
-                  int id = display.getDisplay().getDisplayId();
-                  long ms = Math.max(50, now - begun);
-                  String cmd = Math.hypot(px - downX, py - downY) < 30 && ms < 500
-                      ? "tap " + (int) downX + " " + (int) downY
-                      : "swipe " + (int) downX + " " + (int) downY + " " + (int) px + " " + (int) py + " " + ms;
-                  shell.execute(() -> sh("input -d " + id + " " + cmd));
-                }
-                return;
-              }''')
-
-          cut('if (pkg.contains("youtube")) browse(', 'Toast.LENGTH_SHORT).show());', r'''if (shizukuOk()) launch(apps.get(i).activityInfo);
-                    else if (pkg.contains("youtube")) browse("https://m.youtube.com");
-                    else if (pkg.contains("chrome") || pkg.contains("browser")) browse("https://www.google.com");
-                    else runOnUiThread(() -> Toast.makeText(this, "شغّل Shizuku واربطه من القائمة", Toast.LENGTH_SHORT).show());''')
-
-          rep('if (x < 124) { page = 0; ', 'if (x < 124) { page = 0; closeApp(); ')
-          rep('else if (page == 6 && x < 196) runOnUiThread(',
-              'else if (page == 6 && x < 196 && appPkg != null) { int id = display.getDisplay().getDisplayId(); shell.execute(() -> sh("input -d " + id + " keyevent 4")); }\n      else if (page == 6 && x < 196) runOnUiThread(')
-
-          # ---------- surfaces ----------
-          cut('for (HitResult hr : f.hitTest(cursor[0], cursor[1])) {', 'shownAt = dragPose;', r'''dragPlane = null;
-                    for (HitResult hr : f.hitTest(cursor[0], cursor[1])) {
-                    if (hr.getDistance() < .35f) continue; // skip the user's own hand
-                    Pose on = hr.getHitPose();
-                    boolean flat = false;
-                    if (hr.getTrackable() instanceof Plane) {
-                      Plane surface = (Plane) hr.getTrackable();
-                      if (!surface.isPoseInPolygon(on)) continue;
-                      dragPlane = surface;
-                      flat = surface.getType() == Plane.Type.HORIZONTAL_UPWARD_FACING;
-                    } else if (!(hr.getTrackable() instanceof DepthPoint)) continue;
-                    float[] n = on.getYAxis();
-                    float bx = eyeAt.tx() - on.tx(), bz = eyeAt.tz() - on.tz();
-                    boolean wall = Math.abs(n[1]) < .5f;
-                    float nx = wall ? n[0] : bx, nz = wall ? n[2] : bz;
-                    if (nx * bx + nz * bz < 0) { nx = -nx; nz = -nz; }
-                    float nl = Math.max(.01f, (float) Math.sqrt(nx * nx + nz * nz));
-                    double turn = Math.atan2(nx, nz);
-                    float lift = flat ? .25f * scale + .01f : 0;
-                    dragPose = new Pose(new float[]{on.tx() + nx / nl * .03f, on.ty() + lift, on.tz() + nz / nl * .03f},
-                        new float[]{0, (float) Math.sin(turn / 2), 0, (float) Math.cos(turn / 2)});
-                    break;
-                  }
-                  dragPose = collide(dragPose, eyeAt);
-                  shownAt = dragPose;''')
-
-          rep('anchor = session.createAnchor(new Pose(pos, new float[]{0, (float) Math.sin(yaw / 2), 0, (float) Math.cos(yaw / 2)}));',
-              'anchor = session.createAnchor(collide(new Pose(pos, new float[]{0, (float) Math.sin(yaw / 2), 0, (float) Math.cos(yaw / 2)}), cam.getPose()));')
-
-          rep('surface, 2 | 8', 'surface, 1 | 2 | 8')
-          open(path, 'w', encoding='utf-8').write(s)
-          EOF
-      - name: Add ping pong
-        run: |
-          cat > app/src/main/java/com/shaheen/vr/Pong.java <<'EOF'
-          package com.shaheen.vr;
-
-          import java.util.Random;
-
-          /* Physics + rules, in metres. Table top is y=0, net at z=0, player at +z, robot at -z. */
-          class Pong {
-            static final float HW = .7625f, HL = 1.37f, NET = .1525f, R = .02f, FLOOR = -.76f, G = 9.81f, DRAG = .12f, MAG = .35f;
-            static final int ME = 0, BOT = 1;
-            static final int S_NONE = 0, S_TABLE = 1, S_PADDLE = 2, S_NET = 3, S_POINT = 4;
-
-            final float[] p = new float[3], v = new float[3];
-            final float[] me = {.25f, .15f, 1.3f}, meV = new float[3], bot = {0, .2f, -1.5f};
-            float spin, wait = 1.5f, cool, aimErr;
-            final int[] score = new int[2];
-            int server = ME, last = ME, sound, winner = -1;
-            boolean live, bounced;
-            final Random rnd;
-
-            Pong(long seed) { rnd = new Random(seed); reset(); }
-
-            static float clamp(float x, float a, float b) { return Math.max(a, Math.min(b, x)); }
-
-            void reset() {
-              live = false; bounced = false; spin = 0; last = server;
-              v[0] = v[1] = v[2] = 0;
-              p[0] = 0; p[1] = .22f; p[2] = server == ME ? 1.3f : -1.45f;
-              wait = 1.2f;
-            }
-
-            void point(int who) {
-              score[who]++;
-              sound = S_POINT;
-              int a = score[ME], b = score[BOT], total = a + b;
-              if (Math.max(a, b) >= 11 && Math.abs(a - b) >= 2) winner = a > b ? ME : BOT;
-              server = (a >= 10 && b >= 10) ? total % 2 : (total / 2) % 2;
-              reset();
-              wait = winner >= 0 ? 5f : 1.5f;
-            }
-
-            /* launch the ball so that it lands near (tx, tz) after about t seconds, clearing the net */
-            void shoot(float tx, float tz, float t, float sp) {
-              spin = sp;
-              for (int i = 0; i < 12; i++) {
-                float comp = 1 + .5f * DRAG * t;
-                v[0] = (tx - p[0]) / t * comp;
-                v[2] = (tz - p[2]) / t * comp;
-                float g = G + MAG * spin * Math.abs(v[2]);
-                v[1] = (R - p[1] + .5f * g * t * t) / t * (1 + .25f * DRAG * t);
-                float tn = t * Math.abs(p[2]) / Math.max(.01f, Math.abs(tz - p[2]));
-                if (p[1] + v[1] * tn - .5f * g * tn * tn > NET + .05f) break;
-                t += .05f;
-              }
-              sound = S_PADDLE;
-              cool = .25f;
-              bounced = false;
-              live = true;
-            }
-
-            private boolean touches(float[] pad, float reach) {
-              float dx = p[0] - pad[0], dy = p[1] - pad[1], dz = p[2] - pad[2];
-              return dx * dx + dy * dy + dz * dz * .5f < reach * reach;
-            }
-
-            private void playerHit() {
-              float swing = (float) Math.sqrt(meV[0] * meV[0] + meV[1] * meV[1] + meV[2] * meV[2]);
-              float power = clamp(Math.max(0, -meV[2]) / 2.5f + swing / 8f, 0, 1.4f);
-              float tx = clamp((p[0] - me[0]) * 2.5f + meV[0] * .22f, -.9f, .9f);
-              float tz = -.4f - .75f * power;                 /* swing too hard and it goes long */
-              shoot(tx, tz, .68f - .2f * Math.min(1, power), clamp(meV[1] * .8f, -1.5f, 2f));
-              last = ME;
-              aimErr = rnd.nextFloat() < .15f ? (rnd.nextBoolean() ? .35f : -.35f) : (rnd.nextFloat() - .5f) * .16f;
-            }
-
-            private void botHit() {
-              float tx = (rnd.nextFloat() - .5f) * 1.1f, tz = .55f + rnd.nextFloat() * .6f;
-              if (rnd.nextFloat() < .08f) tz = 1.6f;           /* the robot makes mistakes too */
-              shoot(tx, tz, .6f + rnd.nextFloat() * .15f, rnd.nextFloat() * .8f);
-              last = BOT;
-            }
-
-            void step(float dt) {
-              sound = S_NONE;
-              if (winner >= 0) {
-                wait -= dt;
-                if (wait <= 0) { winner = -1; score[0] = score[1] = 0; server = ME; reset(); }
-                return;
-              }
-              moveBot(dt);
-              if (!live) {
-                wait -= dt;
-                if (wait <= 0) {
-                  if (server == ME) { if (touches(me, .15f)) playerHit(); }
-                  else { shoot((rnd.nextFloat() - .5f) * .8f, .75f, .7f, 0); last = BOT; }
-                }
-                return;
-              }
-              int n = (int) Math.ceil(dt / .002f);
-              float h = dt / n;
-              for (int i = 0; i < n && live; i++) substep(h);
-            }
-
-            private void substep(float h) {
-              float speed = (float) Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-              float oz = p[2], oy = p[1];
-              v[0] -= DRAG * speed * v[0] * h / 2;
-              v[1] -= (G + MAG * spin * Math.abs(v[2]) + DRAG * speed * v[1] / 2) * h;
-              v[2] -= DRAG * speed * v[2] * h / 2;
-              for (int k = 0; k < 3; k++) p[k] += v[k] * h;
-              cool -= h;
-
-              if (oz * p[2] <= 0 && p[1] < NET + R && p[1] > -R && Math.abs(p[0]) < HW + .15f) {
-                p[2] = oz; v[2] *= -.12f; v[0] *= .5f; v[1] *= .5f; sound = S_NET;
-              }
-              if (v[1] < 0 && oy >= R && p[1] < R && Math.abs(p[0]) <= HW && Math.abs(p[2]) <= HL) {
-                p[1] = R;
-                v[1] = -v[1] * .9f;
-                float kick = clamp(spin * .12f, -.15f, .2f);   /* topspin jumps forward, backspin brakes */
-                v[2] *= .93f + kick; v[0] *= .95f; spin *= .6f;
-                sound = S_TABLE;
-                int side = p[2] > 0 ? ME : BOT;
-                if (side == last) { point(1 - last); return; }
-                if (bounced) { point(last); return; }
-                bounced = true;
-              }
-              if (cool <= 0) {
-                if (last == BOT && bounced && p[2] > .4f && touches(me, .15f)) playerHit();
-                else if (last == ME && bounced && p[2] < -.5f && touches(bot, .13f)) botHit();
-              }
-              if (p[1] < FLOOR + R || Math.abs(p[2]) > 3.2f || Math.abs(p[0]) > 2.5f) point(bounced ? last : 1 - last);
-            }
-
-            private void moveBot(float dt) {
-              float tx = 0, ty = .2f, tz = -1.5f;
-              if (live && last == ME) { tx = p[0] + aimErr; ty = clamp(p[1], -.15f, .65f); tz = clamp(p[2], -1.75f, -1.2f); }
-              float max = 1.9f * dt;                           /* difficulty: raise for a stronger robot */
-              bot[0] += clamp(tx - bot[0], -max, max);
-              bot[1] += clamp(ty - bot[1], -max, max);
-              bot[2] += clamp(tz - bot[2], -max, max);
-            }
-          }
-          EOF
-          cat > app/src/main/java/com/shaheen/vr/PongActivity.java <<'EOF'
-          package com.shaheen.vr;
-
-          import android.app.Activity;
-          import android.graphics.*;
-          import android.media.AudioManager;
-          import android.media.Image;
-          import android.media.ToneGenerator;
-          import android.opengl.*;
-          import android.os.Bundle;
-          import android.view.View;
-          import android.view.WindowManager;
-          import android.widget.Toast;
-          import com.google.ar.core.*;
-          import com.google.ar.core.Camera;
-          import android.graphics.ImageFormat;
-          import android.opengl.Matrix;
-          import com.google.mediapipe.framework.image.BitmapImageBuilder;
-          import com.google.mediapipe.tasks.components.containers.NormalizedLandmark;
-          import com.google.mediapipe.tasks.core.BaseOptions;
-          import com.google.mediapipe.tasks.vision.core.RunningMode;
-          import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker;
-          import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult;
-          import java.io.ByteArrayOutputStream;
-          import java.nio.*;
-          import java.util.List;
-          import java.util.concurrent.*;
-          import java.util.concurrent.atomic.AtomicBoolean;
-          import javax.microedition.khronos.egl.EGLConfig;
-          import javax.microedition.khronos.opengles.GL10;
-
-          public class PongActivity extends Activity implements GLSurfaceView.Renderer {
-            static final float HEAD_Y = .7f, HEAD_Z = 1.75f;   /* player's head in table space */
-            GLSurfaceView view;
-            Session session;
-            HandLandmarker hands;
-            ToneGenerator tone;
-            final ExecutorService worker = Executors.newSingleThreadExecutor();
-            final AtomicBoolean busy = new AtomicBoolean();
-            volatile float[] hand;
-            volatile boolean recenter = true;
-            boolean install = true;
-            final Pong game = new Pong(System.nanoTime());
-            int w, h, camTex, textTex, prog, textProg;
-            int aP, aN, uMvp, uModel, uColor, uLit, tP, tT, tMvp;
-            long last;
-            String shown = "";
-            Pose origin;
-            float yaw;
-            final float[] world = new float[16], vp = new float[16], tmp = new float[16], model = new float[16];
-            FloatBuffer cube, sphere, cyl, net, board;
-
-            @Override protected void onCreate(Bundle b) {
-              super.onCreate(b);
-              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-              view = new GLSurfaceView(this);
-              view.setEGLContextClientVersion(2);
-              view.setRenderer(this);
-              view.setOnClickListener(v -> recenter = true);
-              setContentView(view);
-              tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 70);
-              try {
-                hands = HandLandmarker.createFromOptions(this, HandLandmarker.HandLandmarkerOptions.builder()
-                    .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand.task").build())
-                    .setRunningMode(RunningMode.IMAGE).setNumHands(1).build());
-              } catch (Exception e) { toast("Hand: " + e.getMessage()); }
-              if (checkSelfPermission("android.permission.CAMERA") != 0)
-                requestPermissions(new String[]{"android.permission.CAMERA"}, 1);
-            }
-
-            void toast(String s) { runOnUiThread(() -> Toast.makeText(this, s, Toast.LENGTH_LONG).show()); }
-
-            @Override protected void onResume() {
-              super.onResume();
-              getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                  | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION);
-              if (checkSelfPermission("android.permission.CAMERA") != 0) return;
-              try {
-                if (session == null) {
-                  if (ArCoreApk.getInstance().requestInstall(this, install) == ArCoreApk.InstallStatus.INSTALL_REQUESTED) {
-                    install = false;
-                    return;
-                  }
-                  session = new Session(this);
-                  Config c = new Config(session);
-                  c.setUpdateMode(Config.UpdateMode.LATEST_CAMERA_IMAGE);
-                  c.setFocusMode(Config.FocusMode.AUTO);
-                  session.configure(c);
-                }
-                session.resume();
-                view.onResume();
-              } catch (Exception e) { toast("ARCore: " + e); }
-            }
-
-            @Override public void onRequestPermissionsResult(int r, String[] p, int[] g) {
-              if (g.length > 0 && g[0] == 0) recreate(); else finish();
-            }
-
-            @Override protected void onPause() {
-              super.onPause();
-              view.onPause();
-              if (session != null) session.pause();
-            }
-
-            @Override protected void onDestroy() {
-              super.onDestroy();
-              worker.shutdown();
-              tone.release();
-              if (session != null) session.close();
-            }
-
-            /* ---------- meshes (position + normal) ---------- */
-            static FloatBuffer fb(float[] v) {
-              FloatBuffer b = ByteBuffer.allocateDirect(v.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
-              b.put(v).position(0);
-              return b;
-            }
-
-            static int put(float[] a, int i, float... v) { for (float x : v) a[i++] = x; return i; }
-
-            static FloatBuffer makeCube() {
-              float[] a = new float[36 * 6];
-              int i = 0;
-              int[][] q = {{0,0},{1,0},{1,1},{0,0},{1,1},{0,1}};
-              for (int axis = 0; axis < 3; axis++)
-                for (int s = -1; s <= 1; s += 2)
-                  for (int[] c : q) {
-                    float[] p = new float[3], n = new float[3];
-                    p[axis] = s * .5f; p[(axis + 1) % 3] = c[0] - .5f; p[(axis + 2) % 3] = c[1] - .5f;
-                    n[axis] = s;
-                    i = put(a, i, p[0], p[1], p[2], n[0], n[1], n[2]);
-                  }
-              return fb(a);
-            }
-
-            static FloatBuffer makeSphere() {
-              int R = 14, S = 20;
-              float[] a = new float[R * S * 36];
-              int i = 0;
-              int[][] q = {{0,0},{1,0},{1,1},{0,0},{1,1},{0,1}};
-              for (int r = 0; r < R; r++)
-                for (int s = 0; s < S; s++)
-                  for (int[] c : q) {
-                    double t = Math.PI * (r + c[0]) / R, f = 2 * Math.PI * (s + c[1]) / S;
-                    float x = (float) (Math.sin(t) * Math.cos(f)), y = (float) Math.cos(t), z = (float) (Math.sin(t) * Math.sin(f));
-                    i = put(a, i, x, y, z, x, y, z);
-                  }
-              return fb(a);
-            }
-
-            /* radius 1, length 1 along Z, closed caps */
-            static FloatBuffer makeCylinder() {
-              int S = 28;
-              float[] a = new float[S * 12 * 6];
-              int i = 0;
-              for (int s = 0; s < S; s++) {
-                float x0 = (float) Math.cos(2 * Math.PI * s / S), y0 = (float) Math.sin(2 * Math.PI * s / S);
-                float x1 = (float) Math.cos(2 * Math.PI * (s + 1) / S), y1 = (float) Math.sin(2 * Math.PI * (s + 1) / S);
-                float[][] side = {{x0,y0,-.5f},{x1,y1,-.5f},{x1,y1,.5f},{x0,y0,-.5f},{x1,y1,.5f},{x0,y0,.5f}};
-                for (float[] p : side) i = put(a, i, p[0], p[1], p[2], p[0], p[1], 0);
-                for (float z = -.5f; z <= .5f; z += 1)
-                  i = put(a, i, 0,0,z,0,0,z*2, x0,y0,z,0,0,z*2, x1,y1,z,0,0,z*2);
-              }
-              return fb(a);
-            }
-
-            static FloatBuffer makeNet() {
-              float hw = Pong.HW + .15f;
-              int cols = 90, rows = 7;
-              float[] a = new float[(cols + 1 + rows + 1) * 12];
-              int i = 0;
-              for (int c = 0; c <= cols; c++) {
-                float x = -hw + 2 * hw * c / cols;
-                i = put(a, i, x,0,0,0,0,1, x,Pong.NET,0,0,0,1);
-              }
-              for (int r = 0; r <= rows; r++) {
-                float y = Pong.NET * r / rows;
-                i = put(a, i, -hw,y,0,0,0,1, hw,y,0,0,0,1);
-              }
-              return fb(a);
-            }
-
-            static int shader(String vs, String fs) {
-              int p = GLES20.glCreateProgram();
-              String[] src = {vs, fs};
-              for (int i = 0; i < 2; i++) {
-                int s = GLES20.glCreateShader(i == 0 ? GLES20.GL_VERTEX_SHADER : GLES20.GL_FRAGMENT_SHADER);
-                GLES20.glShaderSource(s, src[i]);
-                GLES20.glCompileShader(s);
-                GLES20.glAttachShader(p, s);
-              }
-              GLES20.glLinkProgram(p);
-              return p;
-            }
-
-            @Override public void onSurfaceCreated(GL10 gl, EGLConfig c) {
-              int[] t = new int[2];
-              GLES20.glGenTextures(2, t, 0);
-              camTex = t[0]; textTex = t[1];
-              GLES20.glBindTexture(36197, camTex);
-              GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textTex);
-              GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
-              GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
-              GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-              prog = shader("attribute vec3 p,n;uniform mat4 mvp,model;varying vec3 vn,vw;void main(){"
-                  + "vn=mat3(model)*n;vw=(model*vec4(p,1.0)).xyz;gl_Position=mvp*vec4(p,1.0);}",
-                  "precision mediump float;varying vec3 vn,vw;uniform vec4 color;uniform float lit;void main(){"
-                  + "vec3 n=normalize(vn+vec3(0.0001));vec3 l=normalize(vec3(0.0,2.2,0.3)-vw);"
-                  + "float d=max(dot(n,l),0.0);float s=pow(max(dot(n,normalize(l+vec3(0.0,0.4,0.9))),0.0),40.0);"
-                  + "vec3 c=color.rgb*(0.38+0.72*d)+s*0.25;gl_FragColor=vec4(mix(color.rgb,c,lit),color.a);}");
-              textProg = shader("attribute vec3 p;attribute vec2 t;uniform mat4 mvp;varying vec2 v;void main(){v=t;gl_Position=mvp*vec4(p,1.0);}",
-                  "precision mediump float;varying vec2 v;uniform sampler2D s;void main(){gl_FragColor=texture2D(s,v);}");
-              aP = GLES20.glGetAttribLocation(prog, "p"); aN = GLES20.glGetAttribLocation(prog, "n");
-              uMvp = GLES20.glGetUniformLocation(prog, "mvp"); uModel = GLES20.glGetUniformLocation(prog, "model");
-              uColor = GLES20.glGetUniformLocation(prog, "color"); uLit = GLES20.glGetUniformLocation(prog, "lit");
-              tP = GLES20.glGetAttribLocation(textProg, "p"); tT = GLES20.glGetAttribLocation(textProg, "t");
-              tMvp = GLES20.glGetUniformLocation(textProg, "mvp");
-              cube = makeCube(); sphere = makeSphere(); cyl = makeCylinder(); net = makeNet();
-              board = fb(new float[]{-.8f,-.2f,0,0,1, .8f,-.2f,0,1,1, -.8f,.2f,0,0,0, .8f,.2f,0,1,0});
-              shown = "";
-            }
-
-            @Override public void onSurfaceChanged(GL10 gl, int width, int height) { w = width; h = height; }
-
-            /* ---------- drawing ---------- */
-            void mesh(FloatBuffer b, int mode, float r, float g, float bl, float a, float lit) {
-              Matrix.multiplyMM(tmp, 0, vp, 0, model, 0);
-              GLES20.glUniformMatrix4fv(uMvp, 1, false, tmp, 0);
-              GLES20.glUniformMatrix4fv(uModel, 1, false, model, 0);
-              GLES20.glUniform4f(uColor, r, g, bl, a);
-              GLES20.glUniform1f(uLit, lit);
-              b.position(0); GLES20.glVertexAttribPointer(aP, 3, GLES20.GL_FLOAT, false, 24, b);
-              b.position(3); GLES20.glVertexAttribPointer(aN, 3, GLES20.GL_FLOAT, false, 24, b);
-              GLES20.glDrawArrays(mode, 0, b.capacity() / 6);
-            }
-
-            void at(float x, float y, float z, float sx, float sy, float sz) {
-              Matrix.setIdentityM(model, 0);
-              Matrix.translateM(model, 0, x, y, z);
-              Matrix.scaleM(model, 0, sx, sy, sz);
-            }
-
-            void box(float x, float y, float z, float sx, float sy, float sz, float r, float g, float b) {
-              at(x, y, z, sx, sy, sz); mesh(cube, GLES20.GL_TRIANGLES, r, g, b, 1, 1);
-            }
-
-            void ball(float x, float y, float z, float rad, float r, float g, float b) {
-              at(x, y, z, rad, rad, rad); mesh(sphere, GLES20.GL_TRIANGLES, r, g, b, 1, 1);
-            }
-
-            void shadow(float x, float y, float z, float rx, float rz, float alpha) {
-              GLES20.glDepthMask(false);
-              at(x, y, z, rx, .001f, rz); mesh(sphere, GLES20.GL_TRIANGLES, 0, 0, 0, alpha, 0);
-              GLES20.glDepthMask(true);
-            }
-
-            void paddle(float[] p, float r, float g, float b) {
-              at(p[0], p[1], p[2], .085f, .09f, .012f); mesh(cyl, GLES20.GL_TRIANGLES, r, g, b, 1, 1);
-              at(p[0], p[1], p[2], .09f, .095f, .008f); mesh(cyl, GLES20.GL_TRIANGLES, .75f, .55f, .3f, 1, 1);
-              box(p[0], p[1] - .13f, p[2], .03f, .1f, .022f, .6f, .38f, .18f);
-            }
-
-            void limb(float x0, float y0, float z0, float x1, float y1, float z1, float rad) {
-              float dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
-              float len = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
-              if (len < .001f) return;
-              Matrix.setIdentityM(model, 0);
-              Matrix.translateM(model, 0, (x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2);
-              float horizontal = (float) Math.sqrt(dx * dx + dz * dz);
-              Matrix.rotateM(model, 0, (float) Math.toDegrees(Math.atan2(dx, dz)), 0, 1, 0);
-              Matrix.rotateM(model, 0, (float) -Math.toDegrees(Math.atan2(dy, horizontal)), 1, 0, 0);
-              Matrix.scaleM(model, 0, rad, rad, len);
-              mesh(cyl, GLES20.GL_TRIANGLES, .55f, .6f, .68f, 1, 1);
-            }
-
-            void robot() {
-              float x = game.bot[0] * .7f, z = -2.0f, f = Pong.FLOOR;
-              shadow(x, f + .01f, z, .35f, .25f, .4f);
-              limb(x - .1f, f, z, x - .1f, .02f, z, .055f);
-              limb(x + .1f, f, z, x + .1f, .02f, z, .055f);
-              at(x, .24f, z, .22f, .3f, .15f); mesh(sphere, GLES20.GL_TRIANGLES, .95f, .55f, .1f, 1, 1);
-              ball(x, .69f, z, .18f, .85f, .88f, .93f);
-              for (int s = -1; s <= 1; s += 2) {
-                ball(x + s * .065f, .72f, z + .16f, .04f, 1, 1, 1);
-                ball(x + s * .065f, .72f, z + .197f, .018f, .05f, .2f, .5f);
-              }
-              box(x, .62f, z + .17f, .09f, .018f, .02f, .15f, .1f, .1f);
-              limb(x, .86f, z, x, .97f, z, .008f);
-              ball(x, .98f, z, .03f, 1, .15f, .15f);
-              float hx = game.bot[0], hy = game.bot[1] - .12f, hz = game.bot[2];
-              float side = hx >= x ? 1 : -1;
-              limb(x + side * .2f, .38f, z, hx, hy, hz, .035f);
-              limb(x - side * .2f, .38f, z, x - side * .33f, .1f, z + .1f, .035f);
-              ball(hx, hy, hz, .045f, .85f, .88f, .93f);
-              paddle(game.bot, .1f, .1f, .12f);
-            }
-
-            void room() {
-              float f = Pong.FLOOR;
-              box(0, f - .05f, 0, 7, .1f, 9, .55f, .16f, .14f);          /* sports floor */
-              box(0, f + 2.9f, 0, 7, .1f, 9, .16f, .17f, .2f);
-              box(0, f + 1.45f, -4.5f, 7, 2.9f, .1f, .16f, .24f, .36f);
-              box(0, f + 1.45f, 4.5f, 7, 2.9f, .1f, .16f, .24f, .36f);
-              for (int s = -1; s <= 1; s += 2) {
-                box(s * 3.5f, f + 1.45f, 0, .1f, 2.9f, 9, .2f, .3f, .42f);
-                box(s * 1.8f, f + .35f, 0, .06f, .7f, 5, .08f, .2f, .55f);  /* barriers */
-                at(0, f + 2.83f, s * 1.5f, 1.6f, .02f, .25f); mesh(cube, GLES20.GL_TRIANGLES, 1, 1, .95f, 1, 0);
-                float cx = s * 2.5f, cz = -1;                                  /* chairs */
-                box(cx, f + .45f, cz, .42f, .06f, .42f, .8f, .65f, .2f);
-                box(cx + s * .19f, f + .75f, cz, .05f, .55f, .42f, .8f, .65f, .2f);
-                for (int a = -1; a <= 1; a += 2)
-                  for (int b = -1; b <= 1; b += 2) box(cx + a * .17f, f + .22f, cz + b * .17f, .04f, .44f, .04f, .2f, .2f, .22f);
-              }
-            }
-
-            void table() {
-              shadow(0, Pong.FLOOR + .008f, 0, 1.0f, 1.6f, .35f);
-              float hw = Pong.HW, hl = Pong.HL;
-              box(0, -.016f, 0, hw * 2, .03f, hl * 2, .02f, .22f, .48f);
-              for (int s = -1; s <= 1; s += 2) {
-                box(s * (hw - .01f), 0, 0, .02f, .003f, hl * 2, .95f, .95f, .95f);
-                box(0, 0, s * (hl - .01f), hw * 2, .003f, .02f, .95f, .95f, .95f);
-                box(s * (hw + .15f), Pong.NET / 2, 0, .02f, Pong.NET + .02f, .02f, .1f, .1f, .1f);
-                for (int a = -1; a <= 1; a += 2)
-                  box(s * .65f, (Pong.FLOOR - .03f) / 2, a * 1.1f, .05f, -Pong.FLOOR - .03f, .05f, .12f, .12f, .14f);
-              }
-              box(0, 0, 0, .006f, .002f, hl * 2, .9f, .9f, .9f);
-              at(0, 0, 0, 1, 1, 1); mesh(net, GLES20.GL_LINES, .85f, .85f, .85f, .8f, 0);
-              box(0, Pong.NET, 0, (hw + .15f) * 2, .016f, .008f, .97f, .97f, .97f);
-            }
-
-            void scene() {
-              GLES20.glUseProgram(prog);
-              GLES20.glEnableVertexAttribArray(aP);
-              GLES20.glEnableVertexAttribArray(aN);
-              room();
-              table();
-              robot();
-              float[] p = game.p;
-              boolean over = Math.abs(p[0]) <= Pong.HW && Math.abs(p[2]) <= Pong.HL && p[1] > 0;
-              float floor = over ? .003f : Pong.FLOOR + .01f, k = 1 / (1 + Math.max(0, p[1] - floor) * 2);
-              shadow(p[0], floor, p[2], .018f + .02f * (1 - k), .018f + .02f * (1 - k), .65f * k);
-              if (Math.abs(game.me[0]) < Pong.HW && game.me[2] < Pong.HL) shadow(game.me[0], .004f, game.me[2], .09f, .04f, .3f);
-              paddle(game.me, .82f, .07f, .07f);
-              ball(p[0], p[1], p[2], Pong.R, 1, .93f, .85f);
-              GLES20.glUseProgram(textProg);
-              Matrix.setIdentityM(model, 0);
-              Matrix.translateM(model, 0, 0, 1.35f, -3.2f);
-              Matrix.multiplyMM(tmp, 0, vp, 0, model, 0);
-              GLES20.glUniformMatrix4fv(tMvp, 1, false, tmp, 0);
-              GLES20.glEnableVertexAttribArray(tP);
-              GLES20.glEnableVertexAttribArray(tT);
-              board.position(0); GLES20.glVertexAttribPointer(tP, 3, GLES20.GL_FLOAT, false, 20, board);
-              board.position(3); GLES20.glVertexAttribPointer(tT, 2, GLES20.GL_FLOAT, false, 20, board);
-              GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textTex);
-              GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
-            }
-
-            void updateBoard() {
-              String s = game.winner == Pong.ME ? "فزت!  🏆" : game.winner == Pong.BOT ? "فاز الروبوت 🤖"
-                  : "أنت " + game.score[0] + "   -   " + game.score[1] + " الروبوت";
-              if (s.equals(shown)) return;
-              shown = s;
-              Bitmap bm = Bitmap.createBitmap(512, 128, Bitmap.Config.ARGB_8888);
-              Canvas c = new Canvas(bm);
-              c.drawColor(0xFF0A0F1E);
-              Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-              p.setColor(0xFFFFE066); p.setTextSize(56); p.setTextAlign(Paint.Align.CENTER);
-              c.drawText(s, 256, 84, p);
-              GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textTex);
-              GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bm, 0);
-              bm.recycle();
-            }
-
-            /* ---------- hand tracking ---------- */
-            Pose toTable(Pose p) {
-              float a = -yaw / 2;
-              Pose unrotate = Pose.makeRotation(0, (float) Math.sin(a), 0, (float) Math.cos(a));
-              return Pose.makeTranslation(0, HEAD_Y, HEAD_Z).compose(unrotate)
-                  .compose(Pose.makeTranslation(-origin.tx(), -origin.ty(), -origin.tz())).compose(p);
-            }
-
-            static byte[] nv21(Image im) {
-              int w = im.getWidth(), h = im.getHeight(), i = 0;
-              byte[] out = new byte[w * h * 3 / 2];
-              Image.Plane[] pl = im.getPlanes();
-              ByteBuffer y = pl[0].getBuffer(), u = pl[1].getBuffer(), v = pl[2].getBuffer();
-              for (int r = 0; r < h; r++) { y.position(r * pl[0].getRowStride()); y.get(out, i, w); i += w; }
-              for (int r = 0; r < h / 2; r++)
-                for (int c = 0; c < w / 2; c++) {
-                  int k = r * pl[2].getRowStride() + c * pl[2].getPixelStride();
-                  out[i++] = v.get(k);
-                  out[i++] = u.get(r * pl[1].getRowStride() + c * pl[1].getPixelStride());
-                }
-              return out;
-            }
-
-            void track(Frame frame, Camera cam) {
-              if (hands == null || !busy.compareAndSet(false, true)) return;
-              try (Image im = frame.acquireCameraImage()) {
-                final int iw = im.getWidth(), ih = im.getHeight();
-                final byte[] data = nv21(im);
-                final CameraIntrinsics in = cam.getImageIntrinsics();
-                final float[] f = in.getFocalLength(), c = in.getPrincipalPoint();
-                final Pose camPose = toTable(cam.getPose());
-                worker.execute(() -> {
-                  try {
-                    ByteArrayOutputStream o = new ByteArrayOutputStream();
-                    new YuvImage(data, ImageFormat.NV21, iw, ih, null).compressToJpeg(new Rect(0, 0, iw, ih), 80, o);
-                    Bitmap bm = BitmapFactory.decodeByteArray(o.toByteArray(), 0, o.size());
-                    HandLandmarkerResult res = hands.detect(new BitmapImageBuilder(bm).build());
-                    if (res.landmarks().isEmpty()) return;
-                    List<NormalizedLandmark> l = res.landmarks().get(0);
-                    float u = l.get(9).x() * iw, v = l.get(9).y() * ih;
-                    float size = (float) Math.hypot(u - l.get(0).x() * iw, v - l.get(0).y() * ih);
-                    float d = Pong.clamp(f[0] * .09f / Math.max(size, 1), .2f, .9f);   /* palm is about 9 cm */
-                    float[] q = camPose.transformPoint(new float[]{(u - c[0]) / f[0] * d, -(v - c[1]) / f[1] * d, -d});
-                    /* a little gain so the whole table is within arm's reach */
-                    hand = new float[]{q[0] * 1.5f, HEAD_Y + (q[1] - HEAD_Y) * 1.2f, HEAD_Z + (q[2] - HEAD_Z) * 1.35f};
-                  } catch (Exception e) {
-                    toast("Hand: " + e.getMessage());
-                  } finally { busy.set(false); }
-                });
-              } catch (Exception e) { busy.set(false); }
-            }
-
-            void movePaddle(float dt) {
-              float[] t = hand;
-              float k = 1 - (float) Math.exp(-dt * 22);
-              for (int i = 0; i < 3; i++) {
-                float old = game.me[i];
-                if (t != null) game.me[i] += (t[i] - old) * k;
-                game.meV[i] += ((game.me[i] - old) / Math.max(dt, .001f) - game.meV[i]) * .4f;
-              }
-            }
-
-            @Override public void onDrawFrame(GL10 gl) {
-              GLES20.glViewport(0, 0, w, h);
-              GLES20.glClearColor(0, 0, 0, 1);
-              GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
-              if (session == null) return;
-              try {
-                session.setCameraTextureName(camTex);
-                session.setDisplayGeometry(getWindowManager().getDefaultDisplay().getRotation(), w, h);
-                Frame frame = session.update();
-                Camera cam = frame.getCamera();
-                if (cam.getTrackingState() != TrackingState.TRACKING) { last = 0; return; }
-                Pose head = cam.getDisplayOrientedPose();
-                if (recenter || origin == null) {
-                  recenter = false;
-                  origin = head;
-                  float[] z = head.getZAxis();
-                  yaw = (float) Math.atan2(z[0], z[2]);
-                  hand = null;
-                }
-                long now = System.nanoTime();
-                float dt = last == 0 ? .016f : Math.min(.05f, (now - last) / 1e9f);
-                last = now;
-                track(frame, cam);
-                movePaddle(dt);
-                game.step(dt);
-                if (game.sound == Pong.S_TABLE) tone.startTone(ToneGenerator.TONE_PROP_BEEP, 25);
-                if (game.sound == Pong.S_PADDLE) tone.startTone(ToneGenerator.TONE_PROP_ACK, 40);
-                if (game.sound == Pong.S_POINT) tone.startTone(ToneGenerator.TONE_PROP_PROMPT, 250);
-                updateBoard();
-                GLES20.glEnable(GLES20.GL_DEPTH_TEST);
-                GLES20.glEnable(GLES20.GL_BLEND);
-                GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA);
-                Pose t = toTable(head);
-                for (int eye = 0; eye < 2; eye++) {
-                  GLES20.glViewport(eye * w / 2, 0, w / 2, h);
-                  float[] proj = new float[16], vm = new float[16];
-                  Matrix.perspectiveM(proj, 0, 80, (w / 2f) / h, .03f, 30);
-                  t.compose(Pose.makeTranslation(eye == 0 ? -.032f : .032f, 0, 0)).inverse().toMatrix(vm, 0);
-                  Matrix.multiplyMM(vp, 0, proj, 0, vm, 0);
-                  scene();
-                }
-              } catch (Exception e) {
-                android.util.Log.e("Pong", "frame", e);
-              }
-            }
-          }
-          EOF
-          python3 - <<'EOF'
-          def patch(path, pairs):
-              s = open(path, encoding='utf-8').read()
-              for anchor, new in pairs:
-                  assert s.count(anchor) == 1, 'anchor not found: ' + anchor
-                  s = s.replace(anchor, new)
-              open(path, 'w', encoding='utf-8').write(s)
-
-          patch('app/src/main/AndroidManifest.xml', [('</application>',
-              '<activity android:name=".PongActivity" android:exported="false" android:screenOrientation="landscape" android:configChanges="orientation|screenSize|keyboardHidden"/>\n</application>')])
-
-          link = 'linkButton = button("ربط Shizuku", this::link);'
-          flip = 'if (page == 6) tile(c, portrait ? "أفقي" : "عمودي", 400, 10, 500, 60, 24);'
-          patch('app/src/main/java/com/shaheen/vr/Main.java', [
-              (link, link + '\n    button("بينج بونج", this::playPong);'),
-              (flip, flip + '\n    if (page == 5) tile(c, "بينج بونج", 352, 10, 500, 60, 24);'),
-              ('if (y < 66) {', 'if (y < 66) {\n      if (page == 5 && x > 340) { playPong(); return true; }'),
-              ('void link() {', 'void playPong() {\n    runOnUiThread(() -> startActivity(new android.content.Intent(this, PongActivity.class)));\n  }\n\n  void link() {'),
-          ])
-          EOF
-      - name: Upgrade ping pong
-        run: |
-          python3 - <<'PYEND'
-          A='app/src/main/java/com/shaheen/vr/'
-          s=open(A+'PongActivity.java').read()
-          def rep(a,b):
-              global s
-              assert s.count(a)==1,(a,s.count(a))
-              s=s.replace(a,b)
-          def cut(a,b,new):
-              global s
-              i=s.index(a); j=s.index(b,i); s=s[:i]+new+s[j:]
-          # smooth edges
-          rep("view.setEGLContextClientVersion(2);","""view.setEGLContextClientVersion(2);
-              view.setEGLConfigChooser((egl, d) -> {
-                javax.microedition.khronos.egl.EGLConfig[] found = new javax.microedition.khronos.egl.EGLConfig[1];
-                int[] n = new int[1];
-                egl.eglChooseConfig(d, new int[]{0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3025, 16, 0x3040, 4, 0x3032, 1, 0x3031, 4, 0x3038}, found, 1, n);
-                if (n[0] == 0) egl.eglChooseConfig(d, new int[]{0x3025, 16, 0x3040, 4, 0x3038}, found, 1, n);
-                return found[0];
-              });""")
-          # hand model: GPU, video mode, loaded on the tracking thread
-          cut("    try {\n      hands = HandLandmarker", "    if (checkSelfPermission", """    worker.execute(() -> {
-                try { hands = load(com.google.mediapipe.tasks.core.Delegate.GPU); }
-                catch (Exception e) { hands = load(com.google.mediapipe.tasks.core.Delegate.CPU); }
-              });
-          """)
-          rep("  void toast(String s) {","""  HandLandmarker load(com.google.mediapipe.tasks.core.Delegate d) {
-              return HandLandmarker.createFromOptions(this, HandLandmarker.HandLandmarkerOptions.builder()
-                  .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand.task").setDelegate(d).build())
-                  .setRunningMode(RunningMode.VIDEO).setNumHands(1).build());
-            }
-
-            void toast(String s) {""")
-          cut("  void track(Frame frame, Camera cam) {", "  @Override public void onDrawFrame", """  float depth;
-            long lastTrack;
-            float[] seen;
-            final float[] aim = new float[3], speed = new float[3];
-
-            void track(Frame frame, Camera cam) {
-              long ms = android.os.SystemClock.uptimeMillis();
-              if (hands == null || ms - lastTrack < 30 || !busy.compareAndSet(false, true)) return;
-              lastTrack = ms;
-              try (Image im = frame.acquireCameraImage()) {
-                final int iw = im.getWidth(), ih = im.getHeight();
-                Image.Plane[] pl = im.getPlanes();
-                final byte[] y = Main.plane(pl[0]), cu = Main.plane(pl[1]), cv = Main.plane(pl[2]);
-                final int yRow = pl[0].getRowStride(), cRow = pl[1].getRowStride(), cStep = pl[1].getPixelStride();
-                final CameraIntrinsics in = cam.getImageIntrinsics();
-                final float[] f = in.getFocalLength(), c = in.getPrincipalPoint();
-                final Pose camPose = toTable(cam.getPose());
-                worker.execute(() -> {
-                  try {
-                    Bitmap bm = Main.small(y, cu, cv, iw, ih, yRow, cRow, cStep);
-                    HandLandmarkerResult res = hands.detectForVideo(new BitmapImageBuilder(bm).build(), ms);
-                    if (res.landmarks().isEmpty()) return;
-                    List<NormalizedLandmark> l = res.landmarks().get(0);
-                    float u = l.get(9).x() * iw, v = l.get(9).y() * ih;
-                    float size = (float) Math.hypot(u - l.get(0).x() * iw, v - l.get(0).y() * ih);
-                    float d = Pong.clamp(f[0] * .09f / Math.max(size, 1), .2f, .9f);
-                    depth = depth == 0 ? d : depth + (d - depth) * .25f; // depth from hand size is noisy
-                    float[] q = camPose.transformPoint(new float[]{(u - c[0]) / f[0] * depth, -(v - c[1]) / f[1] * depth, -depth});
-                    hand = new float[]{q[0] * 1.5f, HEAD_Y + (q[1] - HEAD_Y) * 1.2f, HEAD_Z + (q[2] - HEAD_Z) * 1.35f, ms / 1000f};
-                  } catch (Exception e) {
-                    android.util.Log.e("Pong", "hand", e);
-                  } finally { busy.set(false); }
-                });
-              } catch (Exception e) { busy.set(false); }
-            }
-
-            // steady when the hand is still, immediate when it swings, and predicts past the camera delay
-            void movePaddle(float dt) {
-              float[] t = hand;
-              if (t != null && t != seen) {
-                float gap = seen == null ? 0 : t[3] - seen[3];
-                for (int i = 0; i < 3; i++) {
-                  if (gap <= 0 || gap > .3f) { aim[i] = t[i]; speed[i] = 0; continue; }
-                  float before = aim[i];
-                  float move = Math.abs(t[i] - before) / gap;
-                  float cut = 1.5f + 12f * move;
-                  aim[i] += (t[i] - before) * (1 - (float) Math.exp(-6.283f * cut * gap));
-                  speed[i] += ((aim[i] - before) / gap - speed[i]) * .5f;
-                }
-                seen = t;
-              }
-              if (seen == null) return;
-              float age = android.os.SystemClock.uptimeMillis() / 1000f - seen[3];
-              float ahead = age > .2f ? 0 : Math.min(.08f, age);
-              float k = 1 - (float) Math.exp(-dt * 40);
-              for (int i = 0; i < 3; i++) {
-                float old = game.me[i];
-                game.me[i] += (aim[i] + speed[i] * ahead - old) * k;
-                game.meV[i] += ((game.me[i] - old) / Math.max(dt, .001f) - game.meV[i]) * .5f;
-              }
-            }
-
-          """)
-          # real photographed hall around the table
-          rep("  /* ---------- drawing ---------- */","""  int skyProg, skyTex;
-            final FloatBuffer full = fb(new float[]{-1,-1, 1,-1, -1,1, 1,1});
-
-            void loadHall() {
-              skyProg = shader("attribute vec2 p;varying vec2 q;void main(){q=p;gl_Position=vec4(p,0.0,1.0);}",
-                  "precision highp float;uniform sampler2D s;uniform mat4 inv;varying vec2 q;void main(){"
-                  + "vec4 w=inv*vec4(q,1.0,1.0);vec3 d=normalize(w.xyz/w.w);"
-                  + "gl_FragColor=texture2D(s,vec2(atan(d.x,-d.z)/6.2831853+0.5,acos(d.y)/3.14159265));}");
-              int[] id = new int[1];
-              GLES20.glGenTextures(1, id, 0);
-              skyTex = id[0];
-              GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, skyTex);
-              GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
-              GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
-              GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-              try (java.io.InputStream in = getAssets().open("crossfit_gym.jpg")) {
-                BitmapFactory.Options o = new BitmapFactory.Options();
-                o.inSampleSize = 2;
-                Bitmap b = BitmapFactory.decodeStream(in, null, o);
-                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, b, 0);
-                b.recycle();
-              } catch (Exception e) { toast("Hall: " + e.getMessage()); }
-            }
-
-            void drawHall(float[] proj, float[] vm) {
-              float[] look = vm.clone(), both = new float[16], inv = new float[16];
-              look[12] = 0; look[13] = 0; look[14] = 0;
-              Matrix.multiplyMM(both, 0, proj, 0, look, 0);
-              Matrix.invertM(inv, 0, both, 0);
-              GLES20.glDisable(GLES20.GL_DEPTH_TEST);
-              GLES20.glUseProgram(skyProg);
-              int a = GLES20.glGetAttribLocation(skyProg, "p");
-              GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, skyTex);
-              GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(skyProg, "inv"), 1, false, inv, 0);
-              GLES20.glEnableVertexAttribArray(a);
-              GLES20.glVertexAttribPointer(a, 2, GLES20.GL_FLOAT, false, 0, full);
-              GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
-              GLES20.glEnable(GLES20.GL_DEPTH_TEST);
-            }
-
-            /* ---------- drawing ---------- */""")
-          rep('shown = "";\n  }\n\n  @Override public void onSurfaceChanged','shown = "";\n    loadHall();\n  }\n\n  @Override public void onSurfaceChanged')
-          rep("    room();\n    table();","    table();")
-          rep("scene();","drawHall(proj, vm);\n        scene();")
-          # soft shadows
-          rep("at(x, y, z, rx, .001f, rz); mesh(sphere, GLES20.GL_TRIANGLES, 0, 0, 0, alpha, 0);",
-          """for (int i = 0; i < 4; i++) {
-                float k = 1.45f - i * .22f;
-                at(x, y + i * .0003f, z, rx * k, .001f, rz * k); mesh(sphere, GLES20.GL_TRIANGLES, 0, 0, 0, alpha * .36f, 0);
-              }""")
-          open(A+'PongActivity.java','w').write(s)
-          p=open(A+'Pong.java').read()
-          assert p.count("touches(me, .15f)")==2
-          open(A+'Pong.java','w').write(p.replace("touches(me, .15f)","touches(me, .2f)"))
-
-          # ---- faster hand: less GPU load, less smoothing, more reach ----
-          s=open(A+'PongActivity.java').read()
-          cut("    view.setEGLConfigChooser((egl, d) -> {", "    view.setRenderer(this);", """    view.setEGLConfigChooser(8, 8, 8, 8, 16, 0);
-              android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-              int longSide = Math.max(dm.widthPixels, dm.heightPixels), shortSide = Math.min(dm.widthPixels, dm.heightPixels);
-              view.getHolder().setFixedSize(1280, 1280 * shortSide / longSide);
-          """)
-          rep("""      try { hands = load(com.google.mediapipe.tasks.core.Delegate.GPU); }
-                catch (Exception e) { hands = load(com.google.mediapipe.tasks.core.Delegate.CPU); }""",
-          """      hands = load(com.google.mediapipe.tasks.core.Delegate.CPU); // leaves the GPU free for drawing""")
-          rep("ms - lastTrack < 30 ||","ms - lastTrack < 15 ||")
-          rep("(d - depth) * .25f;","(d - depth) * .5f;")
-          rep("q[0] * 1.5f, HEAD_Y + (q[1] - HEAD_Y) * 1.2f","q[0] * 2.4f, HEAD_Y + (q[1] - HEAD_Y) * 1.6f")
-          rep("float cut = 1.5f + 12f * move;","float cut = 4f + 30f * move;")
-          rep("Math.min(.08f, age)","Math.min(.12f, age + .03f)")
-          rep("Math.exp(-dt * 40)","Math.exp(-dt * 70)")
-          rep("session = new Session(this);","""session = new Session(this);
-                  List<CameraConfig> fast = session.getSupportedCameraConfigs(new CameraConfigFilter(session)
-                     
+          cp app/build/outputs/apk/debug/app-debug.apk ShaheenVR.apk
+          gh release create v$GITHUB_RUN_NUMBER ShaheenVR.apk --repo $GITHUB_REPOSITORY --title "Shaheen VR $GITHUB_RUN_NUMBER"
