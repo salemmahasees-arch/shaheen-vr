@@ -381,6 +381,30 @@ jobs:
               else showMenu();
             }
 
+            int flatProg;
+
+            void drawSurfaces(Camera cam) {
+              if (flatProg == 0)
+                flatProg = program("attribute vec2 p;uniform mat4 m;void main(){gl_Position=m*vec4(p.x,0.0,p.y,1.0);}",
+                    "precision mediump float;void main(){gl_FragColor=vec4(0.0,0.15,0.5,0.5);}");
+              float[] proj = new float[16], vm = new float[16], vp = new float[16], model = new float[16], m = new float[16];
+              cam.getProjectionMatrix(proj, 0, .05f, 50);
+              cam.getViewMatrix(vm, 0);
+              Matrix.multiplyMM(vp, 0, proj, 0, vm, 0);
+              GLES20.glUseProgram(flatProg);
+              GLES20.glDisableVertexAttribArray(1);
+              for (Plane pl : session.getAllTrackables(Plane.class)) {
+                if (pl.getTrackingState() != TrackingState.TRACKING || pl.getSubsumedBy() != null) continue;
+                pl.getCenterPose().toMatrix(model, 0);
+                Matrix.multiplyMM(m, 0, vp, 0, model, 0);
+                GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(flatProg, "m"), 1, false, m, 0);
+                FloatBuffer shape = pl.getPolygon();
+                GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, shape);
+                GLES20.glEnableVertexAttribArray(0);
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_FAN, 0, shape.limit() / 2);
+              }
+            }
+
             void paintUi() {
               String clock = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(new java.util.Date());
               String state = page + " " + entry + (page == 1 ? clock : "") + (page == 3 ? watch() : "") + night + appPage;
@@ -472,7 +496,7 @@ jobs:
                   else if (x > 160 && x < 352) return false;
                   return true;
                 }
-                if (y < 96 || y > 226 || x < 128) return true;
+                if (y < 96 || y > 226 || x < 128) return false;
                 int i = (int) ((x - 128) / 94);
                 if (i == 0) browse("https://m.youtube.com");
                 else if (i == 1) browse("https://www.google.com");
@@ -659,7 +683,7 @@ jobs:
                   float[] q = new float[8];
                   for (int i = 0; i < 8; i++) q[i] = out.get(i);
                   double ratio = Math.hypot(q[0] - q[2], q[1] - q[3]) / Math.hypot(q[4] - q[6], q[5] - q[7]);
-                  now = ratio < (pinch ? .45 : .3);
+                  now = ratio < (pinch ? .55 : .38);
                   float tx = (q[0] + q[2]) / 2, ty = (q[1] + q[3]) / 2;
                   if (smooth == null) smooth = new float[]{tx, ty};
                   smooth[0] += (tx - smooth[0]) * .5f;
@@ -782,8 +806,9 @@ jobs:
                   GLES20.glViewport(eye * w / 2, 0, w / 2, h);
                   if (night) draw(winProg, GLES20.GL_TEXTURE_2D, skyTex, ndc, winUv, id);
                   else draw(camProg, 36197, camTex, ndc, camUv, id);
-                  if (visible) draw(winProg, GLES20.GL_TEXTURE_2D, winTex, quad, winUv, res);
-                  if (visible && page == 6) drawWeb(res);
+                  if ((scanning || dragging) && tracking) drawSurfaces(cam);
+                  if (!scanning && visible) draw(winProg, GLES20.GL_TEXTURE_2D, winTex, quad, winUv, res);
+                  if (!scanning && visible && page == 6) drawWeb(res);
                   if (cursor != null) {
                     int s = now ? 14 : 26;
                     GLES20.glEnable(GLES20.GL_SCISSOR_TEST);
@@ -869,27 +894,6 @@ jobs:
 
           // push the window out of any detected surface it would sink into
           Pose collide(Pose p, Pose eye) {
-            float[][] pts = {{0, 0, 0}, {-.4f, -.25f, 0}, {.4f, -.25f, 0}, {-.4f, .25f, 0}, {.4f, .25f, 0}};
-            for (int pass = 0; pass < 2; pass++)
-              for (Plane pl : session.getAllTrackables(Plane.class)) {
-                if (pl.getTrackingState() != TrackingState.TRACKING || pl.getSubsumedBy() != null) continue;
-                Pose c = pl.getCenterPose();
-                float[] n = c.getYAxis();
-                float e = n[0] * (eye.tx() - c.tx()) + n[1] * (eye.ty() - c.ty()) + n[2] * (eye.tz() - c.tz());
-                if (e < 0) { n = new float[]{-n[0], -n[1], -n[2]}; e = -e; }
-                float push = 0;
-                for (float[] k : pts) {
-                  float[] q = p.transformPoint(new float[]{k[0] * scale, k[1] * scale, 0});
-                  float d = n[0] * (q[0] - c.tx()) + n[1] * (q[1] - c.ty()) + n[2] * (q[2] - c.tz());
-                  if (d >= .02f) continue;
-                  float t = e / Math.max(.001f, e - d);
-                  Pose cross = new Pose(new float[]{eye.tx() + (q[0] - eye.tx()) * t, eye.ty() + (q[1] - eye.ty()) * t,
-                      eye.tz() + (q[2] - eye.tz()) * t}, c.getRotationQuaternion());
-                  if (pl.isPoseInPolygon(cross)) push = Math.max(push, .02f - d);
-                }
-                if (push > 0) p = new Pose(new float[]{p.tx() + n[0] * push, p.ty() + n[1] * push, p.tz() + n[2] * push},
-                    p.getRotationQuaternion());
-              }
             return p;
           }''')
 
@@ -920,11 +924,8 @@ jobs:
               'else if (page == 6 && x < 196 && appPkg != null) { int id = display.getDisplay().getDisplayId(); shell.execute(() -> sh("input -d " + id + " keyevent 4")); }\n      else if (page == 6 && x < 196) runOnUiThread(')
 
           # ---------- surfaces ----------
-          rep('c.setFocusMode(Config.FocusMode.AUTO);',
-              'c.setFocusMode(Config.FocusMode.AUTO);\n        if (session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) c.setDepthMode(Config.DepthMode.AUTOMATIC);')
-
           cut('for (HitResult hr : f.hitTest(cursor[0], cursor[1])) {', 'shownAt = dragPose;', r'''for (HitResult hr : f.hitTest(cursor[0], cursor[1])) {
-                    if (hr.getDistance() < .6f) continue; // skip the user's own hand
+                    if (hr.getDistance() < .35f) continue; // skip the user's own hand
                     Pose on = hr.getHitPose();
                     boolean flat = false;
                     if (hr.getTrackable() instanceof Plane) {
