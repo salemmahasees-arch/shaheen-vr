@@ -691,7 +691,7 @@ jobs:
           import android.graphics.Canvas;
           import android.graphics.Color;
           import android.graphics.LinearGradient;
-          import android.graphics.Matrix;
+          import android.opengl.Matrix;
           import android.graphics.Paint;
           import android.graphics.Shader;
           import android.graphics.SurfaceTexture;
@@ -1230,7 +1230,7 @@ jobs:
                 screen[i * 2] = (out[0] / out[3] + 1f) * 0.5f * eyeW;
                 screen[i * 2 + 1] = (1f - out[1] / out[3]) * 0.5f * h;
               }
-              Matrix toUi = new Matrix();
+              android.graphics.Matrix toUi = new android.graphics.Matrix();
               if (!toUi.setPolyToPoly(screen, 0, new float[]{0, 320, 512, 320, 0, 0, 512, 0}, 0, 4)) return null;
               float[] hit = cursor.clone();
               toUi.mapPoints(hit);
