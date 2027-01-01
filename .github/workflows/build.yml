@@ -14,7 +14,7 @@ jobs:
         run: |
           mkdir -p app/src/main/java/com/shaheen/vr app/src/main/assets
           curl -fL -o app/src/main/assets/hand.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
-          for n in cinema_hall theater_01; do
+          for n in cinema_hall theater_01 crossfit_gym; do
             curl -fL -A shaheen-vr -o app/src/main/assets/$n.jpg "https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Tonemapped%20JPG/$n.jpg"
           done
           cat > settings.gradle <<'EOF'
@@ -1715,6 +1715,159 @@ jobs:
               ('void link() {', 'void playPong() {\n    runOnUiThread(() -> startActivity(new android.content.Intent(this, PongActivity.class)));\n  }\n\n  void link() {'),
           ])
           EOF
+      - name: Upgrade ping pong
+        run: |
+          python3 - <<'PYEND'
+          A='app/src/main/java/com/shaheen/vr/'
+          s=open(A+'PongActivity.java').read()
+          def rep(a,b):
+              global s
+              assert s.count(a)==1,(a,s.count(a))
+              s=s.replace(a,b)
+          def cut(a,b,new):
+              global s
+              i=s.index(a); j=s.index(b,i); s=s[:i]+new+s[j:]
+          # smooth edges
+          rep("view.setEGLContextClientVersion(2);","""view.setEGLContextClientVersion(2);
+              view.setEGLConfigChooser((egl, d) -> {
+                javax.microedition.khronos.egl.EGLConfig[] found = new javax.microedition.khronos.egl.EGLConfig[1];
+                int[] n = new int[1];
+                egl.eglChooseConfig(d, new int[]{0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3025, 16, 0x3040, 4, 0x3032, 1, 0x3031, 4, 0x3038}, found, 1, n);
+                if (n[0] == 0) egl.eglChooseConfig(d, new int[]{0x3025, 16, 0x3040, 4, 0x3038}, found, 1, n);
+                return found[0];
+              });""")
+          # hand model: GPU, video mode, loaded on the tracking thread
+          cut("    try {\n      hands = HandLandmarker", "    if (checkSelfPermission", """    worker.execute(() -> {
+                try { hands = load(com.google.mediapipe.tasks.core.Delegate.GPU); }
+                catch (Exception e) { hands = load(com.google.mediapipe.tasks.core.Delegate.CPU); }
+              });
+          """)
+          rep("  void toast(String s) {","""  HandLandmarker load(com.google.mediapipe.tasks.core.Delegate d) {
+              return HandLandmarker.createFromOptions(this, HandLandmarker.HandLandmarkerOptions.builder()
+                  .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand.task").setDelegate(d).build())
+                  .setRunningMode(RunningMode.VIDEO).setNumHands(1).build());
+            }
+
+            void toast(String s) {""")
+          cut("  void track(Frame frame, Camera cam) {", "  @Override public void onDrawFrame", """  float depth;
+            long lastTrack;
+            float[] seen;
+            final float[] aim = new float[3], speed = new float[3];
+
+            void track(Frame frame, Camera cam) {
+              long ms = android.os.SystemClock.uptimeMillis();
+              if (hands == null || ms - lastTrack < 30 || !busy.compareAndSet(false, true)) return;
+              lastTrack = ms;
+              try (Image im = frame.acquireCameraImage()) {
+                final int iw = im.getWidth(), ih = im.getHeight();
+                Image.Plane[] pl = im.getPlanes();
+                final byte[] y = Main.plane(pl[0]), cu = Main.plane(pl[1]), cv = Main.plane(pl[2]);
+                final int yRow = pl[0].getRowStride(), cRow = pl[1].getRowStride(), cStep = pl[1].getPixelStride();
+                final CameraIntrinsics in = cam.getImageIntrinsics();
+                final float[] f = in.getFocalLength(), c = in.getPrincipalPoint();
+                final Pose camPose = toTable(cam.getPose());
+                worker.execute(() -> {
+                  try {
+                    Bitmap bm = Main.small(y, cu, cv, iw, ih, yRow, cRow, cStep);
+                    HandLandmarkerResult res = hands.detectForVideo(new BitmapImageBuilder(bm).build(), ms);
+                    if (res.landmarks().isEmpty()) return;
+                    List<NormalizedLandmark> l = res.landmarks().get(0);
+                    float u = l.get(9).x() * iw, v = l.get(9).y() * ih;
+                    float size = (float) Math.hypot(u - l.get(0).x() * iw, v - l.get(0).y() * ih);
+                    float d = Pong.clamp(f[0] * .09f / Math.max(size, 1), .2f, .9f);
+                    depth = depth == 0 ? d : depth + (d - depth) * .25f; // depth from hand size is noisy
+                    float[] q = camPose.transformPoint(new float[]{(u - c[0]) / f[0] * depth, -(v - c[1]) / f[1] * depth, -depth});
+                    hand = new float[]{q[0] * 1.5f, HEAD_Y + (q[1] - HEAD_Y) * 1.2f, HEAD_Z + (q[2] - HEAD_Z) * 1.35f, ms / 1000f};
+                  } catch (Exception e) {
+                    android.util.Log.e("Pong", "hand", e);
+                  } finally { busy.set(false); }
+                });
+              } catch (Exception e) { busy.set(false); }
+            }
+
+            // steady when the hand is still, immediate when it swings, and predicts past the camera delay
+            void movePaddle(float dt) {
+              float[] t = hand;
+              if (t != null && t != seen) {
+                float gap = seen == null ? 0 : t[3] - seen[3];
+                for (int i = 0; i < 3; i++) {
+                  if (gap <= 0 || gap > .3f) { aim[i] = t[i]; speed[i] = 0; continue; }
+                  float before = aim[i];
+                  float move = Math.abs(t[i] - before) / gap;
+                  float cut = 1.5f + 12f * move;
+                  aim[i] += (t[i] - before) * (1 - (float) Math.exp(-6.283f * cut * gap));
+                  speed[i] += ((aim[i] - before) / gap - speed[i]) * .5f;
+                }
+                seen = t;
+              }
+              if (seen == null) return;
+              float age = android.os.SystemClock.uptimeMillis() / 1000f - seen[3];
+              float ahead = age > .2f ? 0 : Math.min(.08f, age);
+              float k = 1 - (float) Math.exp(-dt * 40);
+              for (int i = 0; i < 3; i++) {
+                float old = game.me[i];
+                game.me[i] += (aim[i] + speed[i] * ahead - old) * k;
+                game.meV[i] += ((game.me[i] - old) / Math.max(dt, .001f) - game.meV[i]) * .5f;
+              }
+            }
+
+          """)
+          # real photographed hall around the table
+          rep("  /* ---------- drawing ---------- */","""  int skyProg, skyTex;
+            final FloatBuffer full = fb(new float[]{-1,-1, 1,-1, -1,1, 1,1});
+
+            void loadHall() {
+              skyProg = shader("attribute vec2 p;varying vec2 q;void main(){q=p;gl_Position=vec4(p,0.0,1.0);}",
+                  "precision highp float;uniform sampler2D s;uniform mat4 inv;varying vec2 q;void main(){"
+                  + "vec4 w=inv*vec4(q,1.0,1.0);vec3 d=normalize(w.xyz/w.w);"
+                  + "gl_FragColor=texture2D(s,vec2(atan(d.x,-d.z)/6.2831853+0.5,acos(d.y)/3.14159265));}");
+              int[] id = new int[1];
+              GLES20.glGenTextures(1, id, 0);
+              skyTex = id[0];
+              GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, skyTex);
+              GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+              GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+              GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+              try (java.io.InputStream in = getAssets().open("crossfit_gym.jpg")) {
+                BitmapFactory.Options o = new BitmapFactory.Options();
+                o.inSampleSize = 2;
+                Bitmap b = BitmapFactory.decodeStream(in, null, o);
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, b, 0);
+                b.recycle();
+              } catch (Exception e) { toast("Hall: " + e.getMessage()); }
+            }
+
+            void drawHall(float[] proj, float[] vm) {
+              float[] look = vm.clone(), both = new float[16], inv = new float[16];
+              look[12] = 0; look[13] = 0; look[14] = 0;
+              Matrix.multiplyMM(both, 0, proj, 0, look, 0);
+              Matrix.invertM(inv, 0, both, 0);
+              GLES20.glDisable(GLES20.GL_DEPTH_TEST);
+              GLES20.glUseProgram(skyProg);
+              int a = GLES20.glGetAttribLocation(skyProg, "p");
+              GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, skyTex);
+              GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(skyProg, "inv"), 1, false, inv, 0);
+              GLES20.glEnableVertexAttribArray(a);
+              GLES20.glVertexAttribPointer(a, 2, GLES20.GL_FLOAT, false, 0, full);
+              GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+              GLES20.glEnable(GLES20.GL_DEPTH_TEST);
+            }
+
+            /* ---------- drawing ---------- */""")
+          rep('shown = "";\n  }\n\n  @Override public void onSurfaceChanged','shown = "";\n    loadHall();\n  }\n\n  @Override public void onSurfaceChanged')
+          rep("    room();\n    table();","    table();")
+          rep("scene();","drawHall(proj, vm);\n        scene();")
+          # soft shadows
+          rep("at(x, y, z, rx, .001f, rz); mesh(sphere, GLES20.GL_TRIANGLES, 0, 0, 0, alpha, 0);",
+          """for (int i = 0; i < 4; i++) {
+                float k = 1.45f - i * .22f;
+                at(x, y + i * .0003f, z, rx * k, .001f, rz * k); mesh(sphere, GLES20.GL_TRIANGLES, 0, 0, 0, alpha * .36f, 0);
+              }""")
+          open(A+'PongActivity.java','w').write(s)
+          p=open(A+'Pong.java').read()
+          assert p.count("touches(me, .15f)")==2
+          open(A+'Pong.java','w').write(p.replace("touches(me, .15f)","touches(me, .2f)"))
+          PYEND
       - name: Build
         run: gradle assembleDebug --no-daemon
       - name: Publish APK
